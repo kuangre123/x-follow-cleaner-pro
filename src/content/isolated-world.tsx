@@ -19,6 +19,7 @@ import {
   loadDataset,
   loadSchedulerSettings,
   loadUnfollowQueue,
+  resetFollowingProgress,
   saveCapturedFollowingTemplate,
   saveSchedulerSettings,
   STORAGE_KEYS,
@@ -232,25 +233,35 @@ function FloatingPanelApp() {
       }
 
       if (type === "FOLLOWING_RESPONSE_SEEN") {
+        const rawUrl = String(payload?.url || "");
         const tpl = parseFollowingTemplateFromRequest(
-          payload?.url || "",
+          rawUrl,
           payload?.headers || {},
           "auto_hook"
         );
         if (!tpl) return;
+
+        // Check whether X's request carried a pagination cursor or was just a fresh Page-1 load
+        let requestHadCursor = false;
+        try {
+          const u = new URL(rawUrl, window.location.origin);
+          const vars = JSON.parse(u.searchParams.get("variables") || "{}");
+          requestHadCursor = Boolean(vars.cursor);
+        } catch {
+          requestHadCursor = false;
+        }
+
         const users = extractUsersFromFollowingPayload(payload?.payload);
         const cursor = extractBottomCursor(payload?.payload);
         if (users.length > 0) {
+          const endReached = !cursor || cursor.startsWith("0|");
           await upsertBaseAccounts(tpl.source_user_id, users, {
             captured_template: tpl,
-            following_cursor: cursor || undefined
+            following_cursor: endReached ? "" : cursor,
+            completed_following: endReached ? true : undefined,
+            // Never let a Page-1 reload overwrite an already-saved deep cursor at e.g. #250!
+            preserveExistingCursor: !requestHadCursor
           });
-          await appendLog(
-            "info",
-            "PassiveSync",
-            `已同步 ${users.length} 个关注账号并自动完成 12 大领域分类。`,
-            tpl.source_user_id
-          );
           await reloadAll();
         }
       }
@@ -352,11 +363,15 @@ function FloatingPanelApp() {
     };
   }, [checkAutoAndRecovery, launchUnfollowBatchNow]);
 
-  const handleStartExport = async () => {
+  const handleStartExport = async (forceRestart = false) => {
     const ctrl = new TaskController();
     exportCtrlRef.current = ctrl;
     setExportRunning(true);
     try {
+      if (forceRestart && dataset.source_user_id) {
+        await resetFollowingProgress(dataset.source_user_id);
+      }
+
       if (scheduler.export_method === "passive_scroll") {
         await runPassiveScrollExport({
           rpc,
@@ -365,13 +380,35 @@ function FloatingPanelApp() {
         });
         return;
       }
-      if (!dataset.captured_template) {
-        throw new Error("请先打开「正在关注」页自动捕获接口，或切回「零请求平滑滚动」。");
+
+      let tpl = (await loadDataset()).captured_template;
+
+      // If no template captured yet, navigate to /following once to auto-capture it seamlessly!
+      if (!tpl) {
+        setExportProgress({
+          phase: "request",
+          message: "正在进入「正在关注」列表自动捕获接口参数，请稍候 2 秒…"
+        });
+        if (rpc.passiveScrollStep) {
+          await rpc.passiveScrollStep({ screenName: authInfo.screenName });
+        }
+        const waitDeadline = Date.now() + 6_500;
+        while (Date.now() < waitDeadline && !ctrl.stopRequested) {
+          await new Promise((r) => setTimeout(r, 400));
+          tpl = (await loadDataset()).captured_template;
+          if (tpl) break;
+        }
       }
+
+      if (!tpl) {
+        throw new Error("请先进入你的 X「正在关注 (Following)」列表页并向下轻滑一下以激活采集！");
+      }
+
       await runFollowingExport({
-        template: dataset.captured_template,
+        template: tpl,
         rpc,
         controller: ctrl,
+        forceRestart,
         onProgress: setExportProgress
       });
     } catch (err: any) {
@@ -506,19 +543,38 @@ function FloatingPanelApp() {
               <section className="xfc-card">
                 <h3 className="xfc-card-title">
                   <span className="xfc-step-num">1</span>
-                  <span>第一步：采集关注名单</span>
+                  <span>第一步：断点续传采集关注名单</span>
                 </h3>
                 <p className="xfc-note" style={{ marginBottom: 8 }}>
-                  当前已同步 <strong>{totalCount}</strong> 人。点击下方按钮自动滚动你的关注列表并完成 12 大领域归类。
+                  {dataset.completed_following && totalCount > 0 ? (
+                    <>
+                      ✅ <strong>全部 {totalCount} 位关注已采集完成！</strong>
+                    </>
+                  ) : totalCount > 0 && dataset.following_cursor ? (
+                    <>
+                      📍 <strong>已锁定断点进度（已存 {totalCount} 人）</strong>：点下方继续将直接从第{" "}
+                      {totalCount + 1} 人往后拉取，<strong>不会重扫前 {totalCount} 人</strong>。
+                    </>
+                  ) : (
+                    <>
+                      当前已存 <strong>{totalCount}</strong> 人。点击下方按钮按游标分页快速拉取并自动完成 12 大领域归类。
+                    </>
+                  )}
                 </p>
                 <div className="xfc-row">
                   <button
                     type="button"
                     className="xfc-btn primary"
                     disabled={exportRunning}
-                    onClick={handleStartExport}
+                    onClick={() => void handleStartExport(false)}
                   >
-                    {exportRunning ? "正在平滑滚动采集中…" : "启动自动滚动采集"}
+                    {exportRunning
+                      ? "正在从断点拉取中…"
+                      : dataset.completed_following && totalCount > 0
+                        ? "重新从头同步最新名单"
+                        : totalCount > 0 && dataset.following_cursor
+                          ? `继续断点采集（跳过前 ${totalCount} 人）`
+                          : "开始采集关注名单"}
                   </button>
                   {exportRunning ? (
                     <button
@@ -526,7 +582,15 @@ function FloatingPanelApp() {
                       className="xfc-btn"
                       onClick={() => exportCtrlRef.current?.stop()}
                     >
-                      暂停
+                      暂停（保存当前断点）
+                    </button>
+                  ) : totalCount > 0 && dataset.following_cursor && !dataset.completed_following ? (
+                    <button
+                      type="button"
+                      className="xfc-btn"
+                      onClick={() => void handleStartExport(true)}
+                    >
+                      从头重采
                     </button>
                   ) : null}
                 </div>
@@ -541,18 +605,6 @@ function FloatingPanelApp() {
                   <summary>切换采集方式</summary>
                   <div className="xfc-pill-group">
                     <label
-                      className={`xfc-pill-choice ${scheduler.export_method === "passive_scroll" ? "active" : ""}`}
-                    >
-                      <input
-                        type="radio"
-                        checked={scheduler.export_method === "passive_scroll"}
-                        onChange={() =>
-                          void patchScheduler({ export_method: "passive_scroll" as ExportMethod })
-                        }
-                      />
-                      <span>零请求滚动（推荐）</span>
-                    </label>
-                    <label
                       className={`xfc-pill-choice ${scheduler.export_method === "graphql_api" ? "active" : ""}`}
                     >
                       <input
@@ -562,7 +614,19 @@ function FloatingPanelApp() {
                           void patchScheduler({ export_method: "graphql_api" as ExportMethod })
                         }
                       />
-                      <span>API 快速翻页</span>
+                      <span>📍 游标断点续采（推荐）</span>
+                    </label>
+                    <label
+                      className={`xfc-pill-choice ${scheduler.export_method === "passive_scroll" ? "active" : ""}`}
+                    >
+                      <input
+                        type="radio"
+                        checked={scheduler.export_method === "passive_scroll"}
+                        onChange={() =>
+                          void patchScheduler({ export_method: "passive_scroll" as ExportMethod })
+                        }
+                      />
+                      <span>模拟网页滚轮</span>
                     </label>
                   </div>
                 </details>

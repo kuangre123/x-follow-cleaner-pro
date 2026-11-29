@@ -36,6 +36,7 @@ import {
   SMART_PRESET_RULES
 } from "../src/shared/smart-rules";
 import {
+  runFollowingExport,
   runPassiveScrollExport,
   runProfileProbe,
   runUnfollowBatch,
@@ -740,4 +741,97 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
     expect(probedHandles.some((h) => batch1Set.has(h))).toBe(false);
     expect(afterBatch2.accounts.filter((a) => isAccountChecked(a))).toHaveLength(245);
   }, 35_000);
+
+  it("preserves deep following_cursor across Page-1 reloads and resumes directly at #251", async () => {
+    // 1. User already collected 250 accounts with deep cursor "CURSOR_AT_250"
+    const initial250 = Array.from({ length: 250 }, (_, idx) => ({
+      account_id: String(500000 + idx),
+      screen_name: `collected_${idx}`,
+      name: `Collected ${idx}`,
+      profile_url: `https://x.com/collected_${idx}`,
+      avatar_url: "",
+      bio: "Web3 builder",
+      followed_by: false,
+      is_blue_verified: false,
+      verified_type: "",
+      followers_count: 200,
+      following_count: 100,
+      statuses_count: 15,
+      account_created_at: "",
+      protected: false,
+      default_profile_image: false
+    }));
+
+    await upsertBaseAccounts("303001", initial250, {
+      following_cursor: "CURSOR_AT_250",
+      following_page: 3,
+      completed_following: false
+    });
+
+    // 2. Simulate reopening x.com/following -> Page 1 passive response arrives with "CURSOR_AT_20"
+    await upsertBaseAccounts("303001", initial250.slice(0, 20), {
+      following_cursor: "CURSOR_AT_20",
+      preserveExistingCursor: true
+    });
+
+    const afterReload = await loadDataset("303001");
+    // Deep cursor MUST still be locked at "CURSOR_AT_250"!
+    expect(afterReload.following_cursor).toBe("CURSOR_AT_250");
+    expect(afterReload.following_page).toBe(3);
+
+    // 3. Clicking "Continue Export" must pass cursor="CURSOR_AT_250" on the VERY FIRST request!
+    const seenCursors: Array<string | undefined> = [];
+    const resumeRpc: PageRpcBridge = {
+      async getAuthState() {
+        return { authenticated: true, loggedUserId: "303001", screenName: "me" };
+      },
+      async fetchFollowingPage({ variables }) {
+        seenCursors.push(variables.cursor as string | undefined);
+        return {
+          ok: true,
+          status: 200,
+          errorText: "",
+          data: {
+            entries: [
+              {
+                user_results: {
+                  result: {
+                    rest_id: "500250",
+                    core: { screen_name: "collected_250", name: "Person 251" },
+                    legacy: { statuses_count: 10 }
+                  }
+                }
+              },
+              {
+                cursorType: "Bottom",
+                value: "0|END"
+              }
+            ]
+          }
+        };
+      },
+      async destroyFriendship() {
+        return { ok: true, status: 200, bodyText: "{}" };
+      }
+    };
+
+    const resumedDs = await runFollowingExport({
+      template: {
+        endpoint: "https://x.com/i/api/graphql/xyz/Following",
+        query_id: "xyz",
+        source_user_id: "303001",
+        variables: { userId: "303001" },
+        headers: {},
+        captured_at: new Date().toISOString(),
+        capture_method: "auto_hook"
+      },
+      rpc: resumeRpc,
+      controller: new TaskController(),
+      jitterVerifyLease: false
+    });
+
+    expect(seenCursors).toEqual(["CURSOR_AT_250"]);
+    expect(resumedDs.accounts).toHaveLength(251);
+    expect(resumedDs.completed_following).toBe(true);
+  });
 });

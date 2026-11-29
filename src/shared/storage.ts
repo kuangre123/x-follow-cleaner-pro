@@ -159,7 +159,7 @@ export function getStorageAdapter(): RawKVAdapter {
 
 export const STORAGE_KEYS = {
   ACTIVE_SOURCE: "xfc:active-source:v1",
-  SETTINGS: "xfc:settings:v3",
+  SETTINGS: "xfc:settings:v4",
   AUTO_START_TRIGGER: "xfc:auto-start-trigger:v1",
   AI_SETTINGS: "xfc:ai-settings:v1",
   baseDataset: (uid: string) => `xfc:accounts:v4:${uid}`,
@@ -195,7 +195,7 @@ interface MapEnvelope<T> {
 
 export const DEFAULT_SCHEDULER_SETTINGS: UnfollowSchedulerSettings = {
   mode: "manual",
-  export_method: "passive_scroll",
+  export_method: "graphql_api",
   unfollow_method: "dom_click",
   batch_size: 200,
   interval_seconds: 2.5,
@@ -288,8 +288,9 @@ export async function upsertBaseAccounts(
     following_page?: number;
     captured_template?: FollowingCaptureTemplate | null;
     source_screen_name?: string;
+    preserveExistingCursor?: boolean;
   } = {}
-): Promise<BaseStoreEnvelope> {
+): Promise<BaseStoreEnvelope & { newly_added_count: number }> {
   if (!isNumericId(sourceUserId)) {
     throw new Error("缺少有效的 source_user_id，无法保存关注列表。");
   }
@@ -303,11 +304,13 @@ export async function upsertBaseAccounts(
   );
 
   const zeroTweetProbes: Array<{ account_id: string } & ProbeRecord> = [];
+  let newlyAddedCount = 0;
 
   for (const item of incoming) {
     const id = String(item.account_id || "").trim();
     if (!isNumericId(id)) continue;
     const prev = map.get(id);
+    if (!prev) newlyAddedCount += 1;
     map.set(id, {
       ...(prev || {}),
       ...item,
@@ -330,14 +333,32 @@ export async function upsertBaseAccounts(
     }
   }
 
+  // CRITICAL: Never let a passive Page-1 load overwrite a deeper saved breakpoint cursor!
+  const hasExistingDeepProgress =
+    Boolean(existing?.following_cursor) || Boolean(existing?.completed_following);
+  const shouldKeepExistingCursor =
+    Boolean(meta.preserveExistingCursor) && hasExistingDeepProgress;
+
+  const resolvedCursor = shouldKeepExistingCursor
+    ? existing!.following_cursor
+    : meta.following_cursor ?? existing?.following_cursor ?? "";
+
+  const resolvedCompleted = shouldKeepExistingCursor
+    ? existing!.completed_following
+    : meta.completed_following ?? existing?.completed_following ?? false;
+
+  const resolvedPage = shouldKeepExistingCursor
+    ? existing!.following_page
+    : meta.following_page ?? existing?.following_page ?? 0;
+
   const next: BaseStoreEnvelope = {
     schema_version: "x-follow-cleaner-pro-v4",
     source_user_id: sourceUserId,
     source_screen_name: meta.source_screen_name ?? existing?.source_screen_name,
     updated_at: nowIso(),
-    completed_following: meta.completed_following ?? existing?.completed_following ?? false,
-    following_cursor: meta.following_cursor ?? existing?.following_cursor ?? "",
-    following_page: meta.following_page ?? existing?.following_page ?? 0,
+    completed_following: resolvedCompleted,
+    following_cursor: resolvedCursor,
+    following_page: resolvedPage,
     captured_template:
       meta.captured_template !== undefined
         ? meta.captured_template
@@ -369,7 +390,24 @@ export async function upsertBaseAccounts(
     await saveAiTags(sourceUserId, autoTags);
   }
 
-  return next;
+  return { ...next, newly_added_count: newlyAddedCount };
+}
+
+export async function resetFollowingProgress(sourceUserId = ""): Promise<void> {
+  const uid = String(sourceUserId || (await getActiveSourceId())).trim();
+  if (!isNumericId(uid)) return;
+  const existing = await activeAdapter.get<BaseStoreEnvelope | null>(
+    STORAGE_KEYS.baseDataset(uid),
+    null
+  );
+  if (!existing) return;
+  await activeAdapter.set(STORAGE_KEYS.baseDataset(uid), {
+    ...existing,
+    completed_following: false,
+    following_cursor: "",
+    following_page: 0,
+    updated_at: nowIso()
+  });
 }
 
 export async function saveProbeResults(

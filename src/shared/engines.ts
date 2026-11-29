@@ -227,6 +227,7 @@ export async function runFollowingExport(options: {
   template: FollowingCaptureTemplate;
   rpc: PageRpcBridge;
   controller: TaskController;
+  forceRestart?: boolean;
   onProgress?: (u: ProgressUpdate) => void;
   jitterVerifyLease?: boolean;
 }): Promise<DatasetSnapshot> {
@@ -245,19 +246,24 @@ export async function runFollowingExport(options: {
 
   try {
     let dataset = await loadDataset(sourceUserId);
-    let cursor = dataset.completed_following ? "" : dataset.following_cursor || "";
-    let page = dataset.completed_following ? 0 : dataset.following_page || 0;
+    const restartFromTop = Boolean(options.forceRestart) || dataset.completed_following;
+    let cursor = restartFromTop ? "" : dataset.following_cursor || "";
+    let page = restartFromTop ? 0 : dataset.following_page || 0;
     let completed = false;
 
     onProgress?.({
       phase: "start",
-      message: `准备导出关注列表（当前已保存 ${dataset.accounts.length} 人，从第 ${page + 1} 页开始）`,
+      message: cursor
+        ? `📍 已定位断点（跳过已采的 ${dataset.accounts.length} 人，直接从第 ${page + 1} 页接着采）…`
+        : `准备导出关注列表（当前已存 ${dataset.accounts.length} 人）…`,
       current: dataset.accounts.length
     });
     await appendLog(
       "info",
       "Following",
-      `开始分页导出关注列表（模板来源：${template.capture_method === "auto_hook" ? "自动捕获" : "手动 cURL"}）`,
+      cursor
+        ? `从断点游标继续导出（已存 ${dataset.accounts.length} 人，页码 ${page + 1}）`
+        : "从头开始分页导出关注列表",
       sourceUserId
     );
 
@@ -277,7 +283,9 @@ export async function runFollowingExport(options: {
 
       onProgress?.({
         phase: "request",
-        message: `正在请求第 ${page + 1} 页关注数据…（累计 ${dataset.accounts.length} 人）`,
+        message: cursor
+          ? `正在从断点向后拉取第 ${page + 1} 页…（累计已存 ${dataset.accounts.length} 人）`
+          : `正在拉取第 1 页关注数据…`,
         current: dataset.accounts.length
       });
 
@@ -290,18 +298,22 @@ export async function runFollowingExport(options: {
       });
 
       if (resp.status === 429) {
-        await appendLog("warn", "Following", "触发 429 频率限制，已自动保存游标断点。", sourceUserId);
-        throw new Error("X 接口返回 429 限流，已保存当前进度，请休息几分钟后点击继续（或改用零请求滚动模式）。");
+        await appendLog("warn", "Following", "触发 429 频率限制，已保存精确断点游标。", sourceUserId);
+        throw new Error("X 接口返回 429 限流，已锁定当前断点位置，稍后点继续将直接从此处接着采！");
       }
       if (!resp.ok) {
-        throw new Error(`Following 请求失败 (HTTP ${resp.status})：${resp.errorText || "请改用零请求滚动模式"}`);
+        throw new Error(`Following 请求失败 (HTTP ${resp.status})：请刷新一次关注页重新捕获接口后再试`);
       }
 
       const incoming = extractUsersFromFollowingPayload(resp.data);
       const prevCursor = cursor;
       cursor = extractBottomCursor(resp.data);
       page += 1;
-      completed = !cursor || cursor === prevCursor || incoming.length === 0;
+      completed =
+        !cursor ||
+        cursor === prevCursor ||
+        cursor.startsWith("0|") ||
+        incoming.length === 0;
 
       const savedBase = await upsertBaseAccounts(sourceUserId, incoming, {
         completed_following: completed,
@@ -311,11 +323,15 @@ export async function runFollowingExport(options: {
       });
 
       const mutualCount = savedBase.accounts.filter((a) => a.followed_by).length;
+      const newlyAdded = savedBase.newly_added_count;
+
       onProgress?.({
         phase: completed ? "complete" : "progress",
         message: completed
-          ? `导出完成！共 ${savedBase.accounts.length} 人（其中互关 ${mutualCount} 人）`
-          : `第 ${page} 页完成：新增/更新 ${incoming.length} 人，累计 ${savedBase.accounts.length} 人`,
+          ? `✅ 全部采集完成！共 ${savedBase.accounts.length} 人（互关 ${mutualCount} 人）`
+          : newlyAdded === 0
+            ? `⏩ 快速越过已采集区间（第 ${page} 页，累计 ${savedBase.accounts.length} 人）…`
+            : `📥 第 ${page} 页：新增 ${newlyAdded} 人，累计 ${savedBase.accounts.length} 人`,
         current: savedBase.accounts.length,
         total: completed ? savedBase.accounts.length : undefined
       });
@@ -323,8 +339,12 @@ export async function runFollowingExport(options: {
       dataset = await loadDataset(sourceUserId);
 
       if (!completed && !controller.stopRequested) {
-        // Longer randomized human-like pagination pause (1.8s - 3.6s)
-        await controller.waitInterruptible(1800 + Math.floor(Math.random() * 1800));
+        // Fast-forward slightly quicker (700ms) if skipping already-known pages, otherwise 1.1~1.9s
+        const waitMs =
+          newlyAdded === 0
+            ? 650 + Math.floor(Math.random() * 250)
+            : 1100 + Math.floor(Math.random() * 800);
+        await controller.waitInterruptible(waitMs);
       }
     }
 
