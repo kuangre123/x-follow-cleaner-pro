@@ -57,7 +57,7 @@ tests/core-and-engines.test.ts    # 核心解析、存储隔离、白名单保�
 
 ### 方式一：普通用户免编译直接安装（推荐）
 
-1. 前往 [**GitHub Releases**](https://github.com/kuangre123/x-follow-cleaner-pro/releases/latest) 下载最新的 `x-follow-cleaner-pro-v1.3.0.zip` 并解压到本地文件夹。
+1. 前往 [**GitHub Releases**](https://github.com/kuangre123/x-follow-cleaner-pro/releases/latest) 下载最新的 `x-follow-cleaner-pro-v1.4.0.zip` 并解压到本地文件夹。
 2. 打开 Chrome 地址栏输入 `chrome://extensions/`（或 Edge 输入 `edge://extensions/`）。
 3. 开启右上角的 **「开发者模式 (Developer mode)」**。
 4. 点击左上角 **「加载已解压的扩展程序 (Load unpacked)」**，选中刚才解压出来的文件夹即可。

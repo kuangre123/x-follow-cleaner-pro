@@ -989,19 +989,25 @@ export function DashboardApp() {
             ) : null}
 
             {/* Floating Bottom Wizard Action Bar */}
-            <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-20 w-[min(92vw,720px)] rounded-2xl bg-slate-900 text-white px-5 py-3.5 shadow-2xl flex flex-wrap items-center justify-between gap-3">
+            <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-20 w-[min(92vw,760px)] rounded-2xl bg-slate-900 text-white px-5 py-3.5 shadow-2xl flex flex-wrap items-center justify-between gap-3">
               <div className="text-xs sm:text-sm">
                 已标记 <strong className="text-rose-400 text-base">{stats.toRemove}</strong> 人取消关注
                 <span className="text-slate-400 ml-2">（白名单保护 {stats.whitelisted} 人）</span>
               </div>
-              <button
-                type="button"
-                onClick={() => setStep(3)}
-                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 text-xs sm:text-sm font-bold cursor-pointer"
-              >
-                <span>下一步：自动执行取消关注</span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                {stats.toRemove > 0 ? (
+                  <button
+                    type="button"
+                    onClick={handleJumpAndAutoExecute}
+                    className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-rose-500 hover:bg-rose-400 text-white text-xs sm:text-sm font-bold cursor-pointer shadow-sm"
+                  >
+                    <Rocket className="w-4 h-4" />
+                    <span>前往 X 自动开始取消关注 ({stats.toRemove}人)</span>
+                  </button>
+                ) : (
+                  <span className="text-xs text-slate-400">请先在上方标记要取消关注的账号</span>
+                )}
+              </div>
             </div>
           </section>
         ) : null}

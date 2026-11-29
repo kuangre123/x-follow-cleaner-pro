@@ -641,10 +641,10 @@ export async function runUnfollowBatch(options: {
         resume_after: ""
       });
     } else {
-      // Cap batchSize to remaining 24h quota so we never overshoot mid-batch!
+      // Cap batchSize to remaining 24h quota so all queued items up to dailyCap execute in one continuous run!
       const requestedBatchSize = Math.min(
-        50,
-        Math.max(1, Number(options.batchSize || savedSettings.batch_size || 8))
+        500,
+        Math.max(1, Number(options.batchSize || savedSettings.batch_size || 200))
       );
       const effectiveBatchSize = Math.min(requestedBatchSize, initialQuota.remaining);
 

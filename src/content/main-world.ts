@@ -405,7 +405,10 @@ window.addEventListener("message", async (event: MessageEvent) => {
       return;
     }
 
-    // Anti-Ban #2: Real Native DOM Click Unfollow (0 synthetic API calls)
+    // Smart Hybrid Unfollow:
+    // 1) If the target's native -[unfollow] button is already visible on the current page, click it natively.
+    // 2) If off-screen (virtualized list), execute same-origin friendships/destroy.json directly WITHOUT
+    //    jumping the browser URL across dozens of profile pages (avoids stalling & heavy 3rd-party plugins).
     if (action === "DOM_UNFOLLOW_USER") {
       const ct0 = readCookie("ct0");
       const loggedUserId = getLoggedTwid();
@@ -434,115 +437,26 @@ window.addEventListener("message", async (event: MessageEvent) => {
         return;
       }
 
-      let unfollowBtn = findUnfollowButtonOnPage(
+      const visibleBtn = findUnfollowButtonOnPage(
         String(targetUserId),
         String(targetScreenName)
       );
 
-      // If not currently in the viewport (e.g., virtualized off-screen), SPA-navigate to profile
-      if (!unfollowBtn && targetScreenName) {
-        navigateSpa(`/${targetScreenName}`);
-        const deadline = Date.now() + 9_500;
-        while (Date.now() < deadline) {
-          await waitMs(280);
-          if (detectChallengeOrToastLimit()) {
-            reply({
-              ok: false,
-              status: 429,
-              bodyText: "检测到页面频率限制或验证提示"
-            });
-            return;
-          }
-          unfollowBtn = findUnfollowButtonOnPage(
-            String(targetUserId),
-            String(targetScreenName)
+      if (visibleBtn) {
+        await simulateHumanClick(visibleBtn);
+        let confirmBtn: HTMLElement | null = null;
+        const confirmDeadline = Date.now() + 2_500;
+        while (Date.now() < confirmDeadline) {
+          await waitMs(120);
+          confirmBtn = document.querySelector<HTMLElement>(
+            '[data-testid="confirmationSheetConfirm"]'
           );
-          if (unfollowBtn) break;
-
-          if (isAlreadyUnfollowedOnPage(String(targetUserId), String(targetScreenName))) {
-            reply({
-              ok: false,
-              status: 404,
-              bodyText: "not following (该账号当前已处于未关注状态)"
-            });
-            return;
-          }
-
-          const unavailableReason = detectUnavailableProfileText();
-          if (unavailableReason) {
-            reply({
-              ok: false,
-              status: 404,
-              bodyText: unavailableReason
-            });
-            return;
-          }
+          if (confirmBtn) break;
         }
-      }
-
-      if (!unfollowBtn) {
-        if (isAlreadyUnfollowedOnPage(String(targetUserId), String(targetScreenName))) {
-          reply({
-            ok: false,
-            status: 404,
-            bodyText: "not following"
-          });
-          return;
-        }
-        reply({
-          ok: false,
-          status: 400,
-          bodyText: "未能在页面定位到原生「正在关注」按钮（请保持当前 X 标签页在前台可见）"
-        });
-        return;
-      }
-
-      // 1. Click native "Following" button
-      await simulateHumanClick(unfollowBtn);
-
-      // 2. Wait for X's native confirmation sheet and click "Unfollow"
-      let confirmBtn: HTMLElement | null = null;
-      const confirmDeadline = Date.now() + 4_500;
-      while (Date.now() < confirmDeadline) {
-        await waitMs(220);
-        confirmBtn = document.querySelector<HTMLElement>(
-          '[data-testid="confirmationSheetConfirm"]'
-        );
-        if (confirmBtn) break;
-      }
-
-      if (!confirmBtn) {
-        reply({
-          ok: false,
-          status: 400,
-          bodyText: "点击后未弹出确认框，已跳过避免误操作"
-        });
-        return;
-      }
-
-      await waitMs(220 + Math.floor(Math.random() * 380));
-      await simulateHumanClick(confirmBtn);
-
-      // 3. Verify button state flipped to Follow (or disappeared) & check toast
-      const verifyDeadline = Date.now() + 5_000;
-      while (Date.now() < verifyDeadline) {
-        await waitMs(250);
-        if (detectChallengeOrToastLimit()) {
-          reply({
-            ok: false,
-            status: 429,
-            bodyText: "点击后触发 X 频率限制提示，已立即停止并退避"
-          });
-          return;
-        }
-        const stillFollowing = findUnfollowButtonOnPage(
-          String(targetUserId),
-          String(targetScreenName)
-        );
-        if (
-          !stillFollowing ||
-          isAlreadyUnfollowedOnPage(String(targetUserId), String(targetScreenName))
-        ) {
+        if (confirmBtn) {
+          await waitMs(100 + Math.floor(Math.random() * 140));
+          await simulateHumanClick(confirmBtn);
+          await waitMs(280);
           reply({
             ok: true,
             status: 200,
@@ -552,11 +466,40 @@ window.addEventListener("message", async (event: MessageEvent) => {
         }
       }
 
-      reply({
-        ok: false,
-        status: 500,
-        bodyText: "点击确认后按钮状态未变更，可能网络较慢或请求受阻"
-      });
+      // Seamless same-origin fallback (no page navigation, works even when tab is in background!)
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20_000);
+      try {
+        const resp = await nativeFetch(
+          `${window.location.origin}/i/api/1.1/friendships/destroy.json`,
+          {
+            method: "POST",
+            credentials: "include",
+            headers: {
+              accept: "*/*",
+              authorization: `Bearer ${PUBLIC_BEARER}`,
+              "content-type": "application/x-www-form-urlencoded",
+              "x-csrf-token": ct0,
+              "x-twitter-active-user": "yes",
+              "x-twitter-auth-type": "OAuth2Session",
+              "x-twitter-client-language": document.documentElement.lang || "zh-cn"
+            },
+            body: new URLSearchParams({
+              ...DEFAULT_DESTROY_PARAMS,
+              user_id: String(targetUserId)
+            }),
+            signal: controller.signal
+          }
+        );
+        const text = await resp.text();
+        reply({
+          ok: resp.ok,
+          status: resp.status,
+          bodyText: text.slice(0, 400)
+        });
+      } finally {
+        clearTimeout(timer);
+      }
       return;
     }
 

@@ -485,9 +485,12 @@ function FloatingPanelApp() {
               <button
                 type="button"
                 className={`xfc-step-tab ${step === 2 ? "active" : runnableQueue.length > 0 ? "done" : ""}`}
-                onClick={() => setStep(2)}
+                onClick={() => {
+                  setStep(2);
+                  openDashboard();
+                }}
               >
-                ② 分类挑选
+                ② 打开筛选页 ↗
               </button>
               <button
                 type="button"
@@ -584,27 +587,29 @@ function FloatingPanelApp() {
               <section className="xfc-card">
                 <h3 className="xfc-card-title">
                   <span className="xfc-step-num">2</span>
-                  <span>第二步：按分类挑选要取消关注的账号</span>
+                  <span>第二步：在全屏筛选页勾选要取关的人</span>
                 </h3>
                 <p className="xfc-note" style={{ marginBottom: 10 }}>
-                  在大屏向导页按 <strong>Web3 / 编程 / 创作者 / 投资 / 金融 / 八卦</strong> 等分类挑选（当前已标记{" "}
-                  <strong>{runnableQueue.length}</strong> 人取消关注，白名单保护{" "}
-                  <strong>{whitelistedCount}</strong> 人）。
+                  已为你打开全屏筛选向导页！请在筛选页按 <strong>Web3 / 编程 / 创作者 / 投资 / 金融 / 八卦</strong> 等分类勾选，再点底部的「前往 X 自动取消关注」即可自动开跑。
                 </p>
                 <div className="xfc-row">
                   <button type="button" className="xfc-btn accent" onClick={openDashboard}>
-                    打开全屏分类挑选页 ↗
+                    重新打开全屏筛选向导页 ↗
                   </button>
                 </div>
 
-                <div className="xfc-wizard-nav">
-                  <button type="button" className="xfc-btn" onClick={() => setStep(1)}>
-                    ← 上一步
-                  </button>
-                  <button type="button" className="xfc-btn primary" onClick={() => setStep(3)}>
-                    下一步：执行取关 ({runnableQueue.length}) →
-                  </button>
-                </div>
+                {runnableQueue.length > 0 ? (
+                  <div className="xfc-wizard-nav">
+                    <span className="xfc-note">已选定 {runnableQueue.length} 人待取关</span>
+                    <button
+                      type="button"
+                      className="xfc-btn danger"
+                      onClick={() => void launchUnfollowBatchNow()}
+                    >
+                      立即开始自动取关 ({runnableQueue.length}人) →
+                    </button>
+                  </div>
+                ) : null}
               </section>
             ) : null}
 
