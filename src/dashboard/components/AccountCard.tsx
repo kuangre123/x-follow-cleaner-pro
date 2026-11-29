@@ -1,6 +1,8 @@
 import React, { memo, useState } from "react";
 import {
   BadgeCheck,
+  CheckCircle2,
+  Clock,
   ExternalLink,
   Lock,
   Shield,
@@ -9,7 +11,7 @@ import {
 } from "lucide-react";
 import type { MergedAccount, ReviewStatus } from "../../shared/types";
 import { formatCompactNumber, formatShortDate } from "../../shared/utils";
-import { getProbeKind, getProbeStatusLabel } from "../../shared/smart-rules";
+import { getProbeKind, getProbeStatusLabel, isAccountChecked } from "../../shared/smart-rules";
 
 interface AccountCardProps {
   account: MergedAccount;
@@ -27,6 +29,7 @@ export const AccountCard = memo(function AccountCard({
   onCategoryChange
 }: AccountCardProps) {
   const [imgError, setImgError] = useState(false);
+  const checked = isAccountChecked(account);
   const probeKind = getProbeKind(account);
   const isProcessed =
     account.unfollow_status === "success" || Boolean(account.unfollowed_at);
@@ -128,12 +131,21 @@ export const AccountCard = memo(function AccountCard({
                 </select>
               </label>
 
-              {/* Probe Status Pill */}
-              <span
-                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] border ${probeBadgeTone}`}
-              >
-                {getProbeStatusLabel(account)}
-              </span>
+              {/* Explicit Checked / Unchecked Marker + Probe Result */}
+              {checked ? (
+                <span
+                  title={`已于 ${formatShortDate(account.fetched_at)} 完成检测，后续批次自动跳过不重复请求`}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${probeBadgeTone}`}
+                >
+                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                  <span>已检测 · {getProbeStatusLabel(account)}</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                  <Clock className="w-3 h-3 shrink-0" />
+                  <span>未检测</span>
+                </span>
+              )}
             </div>
 
             {account.bio ? (

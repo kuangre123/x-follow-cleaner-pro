@@ -26,9 +26,16 @@ import {
   toCSV
 } from "../src/shared/utils";
 import { classifyAccountWithHeuristics } from "../src/shared/ai-classifier";
-import { filterAndSortAccounts, DEFAULT_FILTERS, SMART_PRESET_RULES } from "../src/shared/smart-rules";
+import {
+  filterAndSortAccounts,
+  DEFAULT_FILTERS,
+  isAccountChecked,
+  MAX_PROBE_BATCH_SIZE,
+  SMART_PRESET_RULES
+} from "../src/shared/smart-rules";
 import {
   runPassiveScrollExport,
+  runProfileProbe,
   runUnfollowBatch,
   TaskController,
   type PageRpcBridge
@@ -650,4 +657,78 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
     expect(scrollSteps).toBeGreaterThanOrEqual(1);
     expect(rawApiCalls).toBe(0);
   });
+
+  it("caps single probe batch at 200 accounts and permanently skips accounts with checked marker", async () => {
+    expect(MAX_PROBE_BATCH_SIZE).toBe(200);
+
+    // Seed 245 unchecked accounts
+    const bulkAccounts = Array.from({ length: 245 }, (_, idx) => ({
+      account_id: String(800000 + idx),
+      screen_name: `user_${idx}`,
+      name: `User ${idx}`,
+      profile_url: `https://x.com/user_${idx}`,
+      avatar_url: "",
+      bio: "Software developer",
+      followed_by: false,
+      is_blue_verified: false,
+      verified_type: "",
+      followers_count: 100,
+      following_count: 100,
+      statuses_count: 25,
+      account_created_at: "",
+      protected: false,
+      default_profile_image: false
+    }));
+
+    await upsertBaseAccounts("909001", bulkAccounts);
+
+    const probedHandles: string[] = [];
+    const fastFetcher = async (screenName: string) => {
+      probedHandles.push(screenName);
+      return {
+        status: 200,
+        record: {
+          last_post_at: new Date().toISOString(),
+          inactive_days: 0,
+          last_post_id: "1890000000000000000",
+          last_post_url: `https://x.com/${screenName}/status/1890000000000000000`,
+          data_status: "ok" as const,
+          fetched_at: new Date().toISOString()
+        }
+      };
+    };
+
+    // Run #1: even if caller passes limit=999, engine must cap at 200!
+    const afterBatch1 = await runProfileProbe({
+      sourceUserId: "909001",
+      limit: 999,
+      intervalMs: 1, // clamped to 500ms internally per worker, use concurrency 8
+      concurrency: 8,
+      fetcher: fastFetcher,
+      controller: new TaskController(),
+      jitterVerifyLease: false
+    });
+
+    expect(probedHandles).toHaveLength(200);
+    expect(afterBatch1.accounts.filter((a) => isAccountChecked(a))).toHaveLength(200);
+
+    // Run #2: must automatically skip all 200 checked accounts and only probe the remaining 45!
+    const batch1Set = new Set(probedHandles);
+    probedHandles.length = 0;
+
+    const afterBatch2 = await runProfileProbe({
+      sourceUserId: "909001",
+      limit: 200,
+      intervalMs: 1,
+      concurrency: 8,
+      fetcher: fastFetcher,
+      controller: new TaskController(),
+      jitterVerifyLease: false
+    });
+
+    expect(probedHandles).toHaveLength(45);
+    // Zero overlap with batch 1!
+    expect(probedHandles.some((h) => batch1Set.has(h))).toBe(false);
+    expect(afterBatch2.accounts.filter((a) => isAccountChecked(a))).toHaveLength(245);
+  }, 35_000);
 });

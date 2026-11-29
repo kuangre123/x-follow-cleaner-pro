@@ -26,6 +26,7 @@ import {
 } from "./storage";
 import { isNumericId, nowIso, sleep } from "./utils";
 import { extractBottomCursor, extractUsersFromFollowingPayload } from "./x-parser";
+import { isAccountChecked, MAX_PROBE_BATCH_SIZE } from "./smart-rules";
 import {
   computeCoffeeBreakMs,
   computeHumanizedDelayMs,
@@ -370,26 +371,29 @@ export async function runProfileProbe(options: {
   );
 
   const intervalMs = Math.max(500, Number(options.intervalMs || 1000));
-  const concurrency = Math.min(8, Math.max(1, Number(options.concurrency || 6)));
-  const limit = Math.max(0, Number(options.limit || 0));
+  const concurrency = Math.min(8, Math.max(1, Number(options.concurrency || 5)));
+  // Hard cap each probe run to at most 200 accounts to avoid IP rate-limiting!
+  const requestedLimit = Number(options.limit || MAX_PROBE_BATCH_SIZE);
+  const limit =
+    requestedLimit > 0
+      ? Math.min(MAX_PROBE_BATCH_SIZE, requestedLimit)
+      : MAX_PROBE_BATCH_SIZE;
   const retryErrors = Boolean(options.retryErrors);
 
-  const transientStatuses = new Set(["rate_limited", "request_error", "parse_error"]);
+  const alreadyCheckedCount = dataset.accounts.filter((acc) => isAccountChecked(acc)).length;
   let targets = dataset.accounts.filter((acc) => {
-    if (acc.statuses_count === 0 && acc.data_status === "empty_timeline") return false;
-    if (retryErrors) {
-      return acc.data_status !== "ok" && acc.data_status !== "empty_timeline";
+    // Accounts with a definitive "checked" marker are ALWAYS skipped!
+    if (isAccountChecked(acc)) return false;
+    if (!retryErrors && acc.fetched_at) {
+      // Had a previous transient error; only include if retryErrors is true or default unchecked
+      return true;
     }
-    return (
-      !acc.fetched_at ||
-      transientStatuses.has(acc.data_status) ||
-      String(acc.data_status || "").startsWith("http_")
-    );
+    return true;
   });
-  if (limit > 0) targets = targets.slice(0, limit);
+  targets = targets.slice(0, limit);
 
   const overallTotal = dataset.accounts.length;
-  let alreadyProbed = dataset.accounts.filter((a) => Boolean(a.fetched_at)).length;
+  let alreadyProbed = alreadyCheckedCount;
   let batchCompleted = 0;
   let nextIdx = 0;
   let fatalError: Error | null = null;
@@ -432,10 +436,12 @@ export async function runProfileProbe(options: {
     onProgress?.({
       phase: targets.length ? "start" : "complete",
       message: targets.length
-        ? `开始匿名探测：待检 ${targets.length} 人（并发 ${concurrency}，免 Cookie 隔离零账号风险）`
-        : `全部 ${alreadyProbed}/${overallTotal} 人均已探测完成`,
-      current: alreadyProbed,
-      total: overallTotal
+        ? `已自动跳过 ${alreadyCheckedCount} 个「已检测」账号 · 本批将检测 ${targets.length} 人（单次上限 ${MAX_PROBE_BATCH_SIZE} 人）`
+        : `全部 ${alreadyCheckedCount}/${overallTotal} 人均带有「已检测」标记，无需重复检测！`,
+      current: alreadyCheckedCount,
+      total: overallTotal,
+      batch_current: 0,
+      batch_total: targets.length
     });
 
     const worker = async (slot: number) => {
@@ -469,7 +475,9 @@ export async function runProfileProbe(options: {
             fetched_at: nowIso()
           };
 
-        if (!hadFetchedBefore) alreadyProbed += 1;
+        if (isAccountChecked({ ...target, ...record })) {
+          alreadyProbed += 1;
+        }
         batchCompleted += 1;
         buffer.push({ account_id: target.account_id, ...record });
 

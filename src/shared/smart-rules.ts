@@ -116,10 +116,29 @@ export const SMART_PRESET_RULES: SmartPresetRule[] = [
   }
 ];
 
+export const MAX_PROBE_BATCH_SIZE = 200;
+
+/**
+ * Returns true if the account has already completed active probing (or was auto-detected as 0-tweets)
+ * and has a definitive status, so future probe runs automatically skip it without repeating network calls.
+ */
+export function isAccountChecked(acc: Pick<MergedAccount, "fetched_at" | "data_status" | "statuses_count">): boolean {
+  if (acc.statuses_count === 0 && acc.data_status === "empty_timeline") return true;
+  if (!acc.fetched_at) return false;
+  const ds = String(acc.data_status || "");
+  if (!ds) return false;
+  if (ds === "rate_limited" || ds === "request_error" || ds === "parse_error" || ds.startsWith("http_")) {
+    return false;
+  }
+  return true;
+}
+
 export function getProbeKind(
   acc: MergedAccount
 ): "pending" | "ok" | "empty" | "abnormal" {
-  if (!acc.fetched_at && acc.statuses_count !== 0) return "pending";
+  if (!isAccountChecked(acc)) {
+    return acc.fetched_at ? "abnormal" : "pending";
+  }
   if (acc.data_status === "ok") return "ok";
   if (acc.data_status === "empty_timeline" || acc.statuses_count === 0) return "empty";
   return "abnormal";

@@ -4,7 +4,6 @@ import panelStyles from "./panel-shadow.css?inline";
 import type {
   DatasetSnapshot,
   ExportMethod,
-  LogEntry,
   ProgressUpdate,
   UnfollowExecutionMethod,
   UnfollowQueueItem,
@@ -17,7 +16,6 @@ import {
   getStorageAdapter,
   loadBatchCheckpoint,
   loadDataset,
-  loadLogs,
   loadSchedulerSettings,
   loadUnfollowQueue,
   saveCapturedFollowingTemplate,
@@ -27,7 +25,6 @@ import {
 import {
   extractBottomCursor,
   extractUsersFromFollowingPayload,
-  parseFollowingTemplateFromCurl,
   parseFollowingTemplateFromRequest
 } from "../shared/x-parser";
 import {
@@ -38,11 +35,9 @@ import {
   runUnfollowBatch,
   TaskController
 } from "../shared/engines";
-import {
-  computeRolling24hQuota,
-  evaluateSafetyPosture
-} from "../shared/anti-ban";
-import { nowIso, toCSV } from "../shared/utils";
+import { isAccountChecked, MAX_PROBE_BATCH_SIZE } from "../shared/smart-rules";
+import { computeRolling24hQuota } from "../shared/anti-ban";
+import { nowIso } from "../shared/utils";
 
 const MAIN_SOURCE = "xfc-pro-main";
 const ISOLATED_SOURCE = "xfc-pro-isolated";
@@ -53,7 +48,7 @@ function createMainWorldRpc(): PageRpcBridge {
       const requestId = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
       const timer = setTimeout(() => {
         window.removeEventListener("message", onMessage);
-        reject(new Error(`页面桥接响应超时 (${action})，请保持 X 标签页处于激活状态后重试。`));
+        reject(new Error(`页面响应超时 (${action})，请保持当前 X 标签页在前台可见。`));
       }, timeoutMs);
 
       function onMessage(event: MessageEvent) {
@@ -89,28 +84,24 @@ function createMainWorldRpc(): PageRpcBridge {
 
 const rpc = createMainWorldRpc();
 
+type PanelStep = 1 | 2 | 3 | 4;
+
 function FloatingPanelApp() {
   const [open, setOpen] = useState(false);
   const [retracted, setRetracted] = useState(false);
+  const [step, setStep] = useState<PanelStep>(1);
+  const stepInitRef = useRef(false);
+
   const [dataset, setDataset] = useState<DatasetSnapshot>(() => createEmptyDataset());
   const [queue, setQueue] = useState<UnfollowQueueItem[]>([]);
   const [scheduler, setScheduler] = useState<UnfollowSchedulerSettings>(
     DEFAULT_SCHEDULER_SETTINGS
   );
-  const [logs, setLogs] = useState<LogEntry[]>([]);
   const [authInfo, setAuthInfo] = useState<{
     authenticated: boolean;
     loggedUserId: string;
     screenName: string;
-    pathname?: string;
   }>({ authenticated: false, loggedUserId: "", screenName: "" });
-
-  const [manualCurl, setManualCurl] = useState("");
-  const [probeLimit, setProbeLimit] = useState(50);
-  const [probeAll, setProbeAll] = useState(false);
-  const [probeDelay, setProbeDelay] = useState(1.5);
-  const [probeConcurrency, setProbeConcurrency] = useState(5);
-  const [probeRetry, setProbeRetry] = useState(false);
 
   const [exportRunning, setExportRunning] = useState(false);
   const [probeRunning, setProbeRunning] = useState(false);
@@ -130,15 +121,25 @@ function FloatingPanelApp() {
     const ds = await loadDataset();
     setDataset(ds);
     const activeUid = ds.source_user_id;
+    let q: UnfollowQueueItem[] = [];
     if (activeUid) {
-      const [q, sched, l] = await Promise.all([
+      const [loadedQueue, sched] = await Promise.all([
         loadUnfollowQueue(activeUid),
-        loadSchedulerSettings(activeUid),
-        loadLogs(activeUid)
+        loadSchedulerSettings(activeUid)
       ]);
-      setQueue(q);
+      q = loadedQueue;
+      setQueue(loadedQueue);
       setScheduler(sched);
-      setLogs(l);
+    }
+    if (!stepInitRef.current && ds.accounts.length > 0) {
+      stepInitRef.current = true;
+      const runnable = q.filter(
+        (item) => !["success", "skipped_unknown", "skipped_unavailable"].includes(item.status)
+      );
+      const unchecked = ds.accounts.filter((a) => !isAccountChecked(a)).length;
+      if (runnable.length > 0) setStep(4);
+      else if (unchecked > 0) setStep(2);
+      else setStep(3);
     }
     rpc
       .getAuthState()
@@ -156,7 +157,6 @@ function FloatingPanelApp() {
     setScheduler(saved);
   };
 
-  // Listen to passive GraphQL captures from MAIN world
   useEffect(() => {
     const onWindowMessage = async (event: MessageEvent) => {
       if (event.source !== window || event.data?.source !== MAIN_SOURCE) return;
@@ -191,7 +191,7 @@ function FloatingPanelApp() {
           await appendLog(
             "info",
             "PassiveSync",
-            `已静默同步原生页面加载的 ${users.length} 个关注账号（0 额外请求）。`,
+            `已同步 ${users.length} 个关注账号并自动完成领域分类。`,
             tpl.source_user_id
           );
           await reloadAll();
@@ -211,7 +211,6 @@ function FloatingPanelApp() {
     };
   }, [reloadAll]);
 
-  // Auto-unfollow & interrupted batch recovery check
   const checkAutoAndRecovery = useCallback(async () => {
     if (checkingAutoRef.current || unfollowCtrlRef.current) return;
     checkingAutoRef.current = true;
@@ -243,7 +242,7 @@ function FloatingPanelApp() {
             onProgress: setUnfollowProgress
           });
         } catch {
-          // Handled in engine logs
+          // Logged in engine
         } finally {
           unfollowCtrlRef.current = null;
           setUnfollowRunning(false);
@@ -279,7 +278,7 @@ function FloatingPanelApp() {
               onProgress: setUnfollowProgress
             });
           } catch {
-            // Logged in storage
+            // Logged
           } finally {
             unfollowCtrlRef.current = null;
             setUnfollowRunning(false);
@@ -296,17 +295,13 @@ function FloatingPanelApp() {
     const timer = setInterval(() => void checkAutoAndRecovery(), 60_000);
     const onFocus = () => void checkAutoAndRecovery();
     window.addEventListener("focus", onFocus);
-
     const onRuntimeMsg = (msg: any) => {
-      if (msg?.type === "XFC_CHECK_AUTO_UNFOLLOW") {
-        void checkAutoAndRecovery();
-      }
+      if (msg?.type === "XFC_CHECK_AUTO_UNFOLLOW") void checkAutoAndRecovery();
     };
     if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       chrome.runtime.onMessage.addListener(onRuntimeMsg);
     }
     void checkAutoAndRecovery();
-
     return () => {
       clearInterval(timer);
       window.removeEventListener("focus", onFocus);
@@ -320,9 +315,8 @@ function FloatingPanelApp() {
     const ctrl = new TaskController();
     exportCtrlRef.current = ctrl;
     setExportRunning(true);
-
     try {
-      if (scheduler.export_method === "passive_scroll" && !manualCurl.trim()) {
+      if (scheduler.export_method === "passive_scroll") {
         await runPassiveScrollExport({
           rpc,
           controller: ctrl,
@@ -330,32 +324,17 @@ function FloatingPanelApp() {
         });
         return;
       }
-
-      let tpl = dataset.captured_template;
-      if (manualCurl.trim()) {
-        tpl = parseFollowingTemplateFromCurl(manualCurl.trim());
-        await saveCapturedFollowingTemplate(tpl);
-        setManualCurl("");
+      if (!dataset.captured_template) {
+        throw new Error("请先打开「正在关注」页自动捕获接口，或切回「零请求平滑滚动」。");
       }
-      if (!tpl) {
-        if (authInfo.screenName) {
-          window.location.href = `https://x.com/${authInfo.screenName}/following`;
-          return;
-        }
-        throw new Error("请先进入你的「正在关注」列表页以捕获接口，或选择上方的「零请求滚动采集」！");
-      }
-
       await runFollowingExport({
-        template: tpl,
+        template: dataset.captured_template,
         rpc,
         controller: ctrl,
         onProgress: setExportProgress
       });
     } catch (err: any) {
-      setExportProgress({
-        phase: "error",
-        message: err?.message || String(err)
-      });
+      setExportProgress({ phase: "error", message: err?.message || String(err) });
     } finally {
       exportCtrlRef.current = null;
       setExportRunning(false);
@@ -363,17 +342,17 @@ function FloatingPanelApp() {
     }
   };
 
-  const handleStartProbe = async () => {
+  const handleStartProbe200 = async () => {
     const ctrl = new TaskController();
     probeCtrlRef.current = ctrl;
     setProbeRunning(true);
     try {
       await runProfileProbe({
         sourceUserId: dataset.source_user_id,
-        limit: probeAll ? 0 : probeLimit,
-        intervalMs: probeDelay * 1000,
-        concurrency: probeConcurrency,
-        retryErrors: probeRetry,
+        limit: MAX_PROBE_BATCH_SIZE, // Strictly capped at 200 per click!
+        intervalMs: 1200,
+        concurrency: 5,
+        retryErrors: false,
         controller: ctrl,
         onProgress: setProbeProgress,
         fetcher: async (screenName) => {
@@ -385,10 +364,7 @@ function FloatingPanelApp() {
         }
       });
     } catch (err: any) {
-      setProbeProgress({
-        phase: "error",
-        message: err?.message || String(err)
-      });
+      setProbeProgress({ phase: "error", message: err?.message || String(err) });
     } finally {
       probeCtrlRef.current = null;
       setProbeRunning(false);
@@ -402,35 +378,18 @@ function FloatingPanelApp() {
     }
   };
 
-  const downloadCsv = () => {
-    const csv = toCSV(dataset.accounts, dataset.source_user_id);
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `x_following_pro_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-
   const runnableQueue = queue.filter(
     (q) => !["success", "skipped_unknown", "skipped_unavailable"].includes(q.status)
   );
-  const probedCount = dataset.accounts.filter((a) => Boolean(a.fetched_at)).length;
-  const mutualCount = dataset.accounts.filter((a) => a.followed_by).length;
+  const totalCount = dataset.accounts.length;
+  const checkedCount = dataset.accounts.filter((a) => isAccountChecked(a)).length;
+  const uncheckedCount = Math.max(0, totalCount - checkedCount);
   const whitelistedCount = dataset.accounts.filter((a) => a.whitelisted).length;
-  const hasTemplate = Boolean(dataset.captured_template);
   const autoActive =
     scheduler.mode === "auto" &&
     ["scheduled", "running"].includes(scheduler.auto_status);
 
   const quota = computeRolling24hQuota(dataset.accounts, scheduler.daily_cap);
-  const posture = evaluateSafetyPosture({
-    unfollowMethod: scheduler.unfollow_method,
-    intervalSeconds: scheduler.interval_seconds,
-    dailyCap: scheduler.daily_cap,
-    humanJitter: scheduler.human_jitter
-  });
   const effectiveNextCount = Math.min(
     scheduler.batch_size,
     runnableQueue.length,
@@ -470,10 +429,7 @@ function FloatingPanelApp() {
         onProgress: setUnfollowProgress
       });
     } catch (err: any) {
-      setUnfollowProgress({
-        phase: "error",
-        message: err?.message || String(err)
-      });
+      setUnfollowProgress({ phase: "error", message: err?.message || String(err) });
     } finally {
       unfollowCtrlRef.current = null;
       setUnfollowRunning(false);
@@ -488,7 +444,7 @@ function FloatingPanelApp() {
         {
           auto_status: "paused",
           next_run_at: "",
-          pause_reason: "用户手动停止了自动执行计划"
+          pause_reason: "用户手动停止了自动计划"
         },
         dataset.source_user_id
       );
@@ -496,15 +452,13 @@ function FloatingPanelApp() {
     }
   };
 
-  const quotaRatio = Math.min(100, Math.round((quota.usedLast24h / quota.dailyCap) * 100));
-
   return (
     <>
       {retracted ? (
         <button
           type="button"
           className="xfc-edge-tab"
-          title="展开 X Follow Cleaner Pro"
+          title="展开 X 取关助手 Pro"
           onClick={() => setRetracted(false)}
         >
           ‹
@@ -517,7 +471,7 @@ function FloatingPanelApp() {
             onClick={() => setOpen((prev) => !prev)}
           >
             <span className="xfc-dot ready" />
-            <span>🛡 X 取关助手 Pro</span>
+            <span>🛡 X 取关向导</span>
             {runnableQueue.length > 0 ? (
               <span style={{ opacity: 0.85 }}>({runnableQueue.length})</span>
             ) : null}
@@ -525,7 +479,7 @@ function FloatingPanelApp() {
           <button
             type="button"
             className="xfc-retract-btn"
-            title="收起至屏幕右侧边缘"
+            title="收起至边缘"
             onClick={() => {
               setOpen(false);
               setRetracted(true);
@@ -540,13 +494,10 @@ function FloatingPanelApp() {
         <aside className="xfc-panel">
           <header className="xfc-header">
             <div className="xfc-header-title">
-              <span>🛡 X Follow Cleaner Pro</span>
-              <span className="xfc-badge">防封加固版</span>
+              <span>🛡 X 取关向导 Pro</span>
+              <span className="xfc-badge">四步引导版</span>
             </div>
             <div className="xfc-header-actions">
-              <button type="button" className="xfc-icon-btn" onClick={openDashboard}>
-                全屏管理台 ↗
-              </button>
               <button type="button" className="xfc-icon-btn" onClick={() => setOpen(false)}>
                 关闭
               </button>
@@ -554,472 +505,347 @@ function FloatingPanelApp() {
           </header>
 
           <div className="xfc-body">
-            {/* Anti-Ban Shield Status Bar */}
-            <div className={`xfc-safety-shield ${posture.level === "low" ? "" : posture.level}`}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700 }}>
-                <span>🛡 {posture.label}</span>
-                <span>
-                  24h 熔断阀：已用 {quota.usedLast24h} / {quota.dailyCap} 人
-                </span>
-              </div>
-              <div className="xfc-quota-bar">
-                <div
-                  className={`xfc-quota-fill ${quota.exhausted ? "exhausted" : quotaRatio >= 75 ? "warn" : ""}`}
-                  style={{ width: `${quotaRatio}%` }}
-                />
-              </div>
-              <div style={{ opacity: 0.88 }}>{posture.tip}</div>
+            {/* Clean 4-Step Wizard Tabs */}
+            <div className="xfc-stepper">
+              <button
+                type="button"
+                className={`xfc-step-tab ${step === 1 ? "active" : totalCount > 0 ? "done" : ""}`}
+                onClick={() => setStep(1)}
+              >
+                ① 采集
+              </button>
+              <button
+                type="button"
+                className={`xfc-step-tab ${step === 2 ? "active" : totalCount > 0 && uncheckedCount === 0 ? "done" : ""}`}
+                onClick={() => setStep(2)}
+              >
+                ② 检测
+              </button>
+              <button
+                type="button"
+                className={`xfc-step-tab ${step === 3 ? "active" : runnableQueue.length > 0 ? "done" : ""}`}
+                onClick={() => setStep(3)}
+              >
+                ③ 挑选
+              </button>
+              <button
+                type="button"
+                className={`xfc-step-tab ${step === 4 ? "active" : ""}`}
+                onClick={() => setStep(4)}
+              >
+                ④ 取关
+              </button>
             </div>
 
-            <div className="xfc-summary-bar">
-              <div>
-                <strong>已采集关注：</strong>
-                {dataset.source_user_id ? (
-                  <>
-                    <strong>{dataset.accounts.length}</strong> 人 · 互关{" "}
-                    <strong>{mutualCount}</strong> · 白名单 <strong>{whitelistedCount}</strong> ·
-                    已探测 <strong>{probedCount}</strong>/{dataset.accounts.length}
-                  </>
-                ) : (
-                  "进入「正在关注」页滑动或点击下方按钮即可采集"
-                )}
-              </div>
-            </div>
-
-            {/* Step 1: Export Following */}
-            <section className="xfc-card">
-              <h3 className="xfc-card-title">
-                <span className="xfc-step-num">1</span>
-                <span>导出关注列表（含互关/简介/头像）</span>
-              </h3>
-
-              <div className="xfc-pill-group">
-                <label
-                  className={`xfc-pill-choice ${scheduler.export_method === "passive_scroll" ? "active" : ""}`}
-                >
-                  <input
-                    type="radio"
-                    name="xfc-export-method"
-                    checked={scheduler.export_method === "passive_scroll"}
-                    disabled={exportRunning}
-                    onChange={() =>
-                      void patchScheduler({ export_method: "passive_scroll" as ExportMethod })
-                    }
-                  />
-                  <span>🛡 零请求滚动采集（最稳）</span>
-                </label>
-                <label
-                  className={`xfc-pill-choice ${scheduler.export_method === "graphql_api" ? "active" : ""}`}
-                >
-                  <input
-                    type="radio"
-                    name="xfc-export-method"
-                    checked={scheduler.export_method === "graphql_api"}
-                    disabled={exportRunning}
-                    onChange={() =>
-                      void patchScheduler({ export_method: "graphql_api" as ExportMethod })
-                    }
-                  />
-                  <span>⚡ API 分页（快速）</span>
-                </label>
-              </div>
-
-              <p className="xfc-note">
-                {scheduler.export_method === "passive_scroll"
-                  ? "你自己手滑页面也会自动静默入库；点击下方按钮将模拟真人缓慢浏览滚动，0 伪造接口请求。"
-                  : hasTemplate
-                    ? "已捕获 Following 接口模板，将按 1.8~3.6 秒随机间隔分页请求。"
-                    : "需先打开一次你的「正在关注」页以自动捕获接口参数。"}
-              </p>
-
-              <div className="xfc-row">
-                <button
-                  type="button"
-                  className="xfc-btn primary"
-                  disabled={exportRunning}
-                  onClick={handleStartExport}
-                >
-                  {exportRunning
-                    ? "正在采集中…"
-                    : scheduler.export_method === "passive_scroll"
-                      ? "启动拟人平滑滚动采集"
-                      : "开始 API 分页导出"}
-                </button>
-                {exportRunning ? (
+            {/* STEP 1 */}
+            {step === 1 ? (
+              <section className="xfc-card">
+                <h3 className="xfc-card-title">
+                  <span className="xfc-step-num">1</span>
+                  <span>第一步：采集关注名单</span>
+                </h3>
+                <p className="xfc-note" style={{ marginBottom: 8 }}>
+                  当前已同步 <strong>{totalCount}</strong> 人。点击下方按钮自动平滑滚动你的关注列表并完成 12 大领域归类。
+                </p>
+                <div className="xfc-row">
                   <button
                     type="button"
-                    className="xfc-btn"
-                    onClick={() => exportCtrlRef.current?.stop()}
+                    className="xfc-btn primary"
+                    disabled={exportRunning}
+                    onClick={handleStartExport}
                   >
-                    暂停
+                    {exportRunning ? "正在平滑滚动采集中…" : "启动自动滚动采集"}
                   </button>
-                ) : null}
-              </div>
+                  {exportRunning ? (
+                    <button
+                      type="button"
+                      className="xfc-btn"
+                      onClick={() => exportCtrlRef.current?.stop()}
+                    >
+                      暂停
+                    </button>
+                  ) : null}
+                </div>
 
-              {scheduler.export_method === "graphql_api" ? (
+                {exportProgress ? (
+                  <div className="xfc-progress">
+                    <span className="xfc-progress-text">{exportProgress.message}</span>
+                  </div>
+                ) : null}
+
                 <details className="xfc-details">
-                  <summary>备用兜底：手动粘贴 Following cURL</summary>
-                  <textarea
-                    className="xfc-textarea"
-                    value={manualCurl}
-                    onChange={(e) => setManualCurl(e.target.value)}
-                    placeholder="仅在自动捕获未生效时粘贴 Copy as cURL (bash)"
-                  />
+                  <summary>高级采集方式</summary>
+                  <div className="xfc-pill-group">
+                    <label
+                      className={`xfc-pill-choice ${scheduler.export_method === "passive_scroll" ? "active" : ""}`}
+                    >
+                      <input
+                        type="radio"
+                        checked={scheduler.export_method === "passive_scroll"}
+                        onChange={() =>
+                          void patchScheduler({ export_method: "passive_scroll" as ExportMethod })
+                        }
+                      />
+                      <span>零请求滚动（防封）</span>
+                    </label>
+                    <label
+                      className={`xfc-pill-choice ${scheduler.export_method === "graphql_api" ? "active" : ""}`}
+                    >
+                      <input
+                        type="radio"
+                        checked={scheduler.export_method === "graphql_api"}
+                        onChange={() =>
+                          void patchScheduler({ export_method: "graphql_api" as ExportMethod })
+                        }
+                      />
+                      <span>API 快速翻页</span>
+                    </label>
+                  </div>
                 </details>
-              ) : null}
 
-              {exportProgress ? (
-                <div className="xfc-progress">
-                  <div className="xfc-progress-track">
-                    <div
-                      className={`xfc-progress-fill ${exportProgress.phase === "complete" ? "complete" : exportProgress.phase === "error" ? "error" : ""}`}
-                      style={{ width: exportProgress.phase === "complete" ? "100%" : "60%" }}
-                    />
+                {totalCount > 0 ? (
+                  <div className="xfc-wizard-nav">
+                    <span className="xfc-note">已有 {totalCount} 人数据</span>
+                    <button
+                      type="button"
+                      className="xfc-btn accent"
+                      onClick={() => setStep(2)}
+                    >
+                      下一步：检测活跃度 →
+                    </button>
                   </div>
-                  <span className="xfc-progress-text">{exportProgress.message}</span>
-                </div>
-              ) : null}
-            </section>
-
-            {/* Step 2: Anonymous Probe */}
-            <section className="xfc-card">
-              <h3 className="xfc-card-title">
-                <span className="xfc-step-num">2</span>
-                <span>免 Cookie 匿名探测活跃度（零账号风险）</span>
-              </h3>
-              <div className="xfc-row">
-                <label className="xfc-field">
-                  <span>本次数量</span>
-                  <input
-                    type="number"
-                    min={1}
-                    disabled={probeAll || probeRunning}
-                    value={probeLimit}
-                    onChange={(e) => setProbeLimit(Number(e.target.value) || 50)}
-                  />
-                </label>
-                <label className="xfc-field">
-                  <span>间隔(秒)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    step={0.5}
-                    disabled={probeRunning}
-                    value={probeDelay}
-                    onChange={(e) => setProbeDelay(Math.max(1, Number(e.target.value) || 1.5))}
-                  />
-                </label>
-                <label className="xfc-field">
-                  <span>并发(1-8)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={8}
-                    disabled={probeRunning}
-                    value={probeConcurrency}
-                    onChange={(e) =>
-                      setProbeConcurrency(Math.min(8, Math.max(1, Number(e.target.value) || 5)))
-                    }
-                  />
-                </label>
-              </div>
-              <div className="xfc-row">
-                <label className="xfc-check">
-                  <input
-                    type="checkbox"
-                    checked={probeAll}
-                    onChange={(e) => setProbeAll(e.target.checked)}
-                  />
-                  <span>探测全部剩余</span>
-                </label>
-                <label className="xfc-check">
-                  <input
-                    type="checkbox"
-                    checked={probeRetry}
-                    onChange={(e) => setProbeRetry(e.target.checked)}
-                  />
-                  <span>重试异常项</span>
-                </label>
-              </div>
-              <div className="xfc-row">
-                <button
-                  type="button"
-                  className="xfc-btn primary"
-                  disabled={probeRunning || dataset.accounts.length === 0}
-                  onClick={handleStartProbe}
-                >
-                  {probeRunning ? "正在匿名探测…" : "开始探测活跃时间"}
-                </button>
-                {probeRunning ? (
-                  <button
-                    type="button"
-                    className="xfc-btn"
-                    onClick={() => probeCtrlRef.current?.stop()}
-                  >
-                    停止
-                  </button>
                 ) : null}
-              </div>
-              {probeProgress ? (
-                <div className="xfc-progress">
-                  <div className="xfc-progress-track">
-                    <div
-                      className={`xfc-progress-fill ${probeProgress.phase === "complete" ? "complete" : probeProgress.phase === "error" ? "error" : ""}`}
-                      style={{
-                        width:
-                          probeProgress.total && probeProgress.current != null
-                            ? `${Math.min(100, Math.round((probeProgress.current / probeProgress.total) * 100))}%`
-                            : "50%"
-                      }}
-                    />
+              </section>
+            ) : null}
+
+            {/* STEP 2 */}
+            {step === 2 ? (
+              <section className="xfc-card">
+                <h3 className="xfc-card-title">
+                  <span className="xfc-step-num">2</span>
+                  <span>第二步：检测发推活跃度（每次≤200人）</span>
+                </h3>
+                <div className="xfc-safety-shield" style={{ marginBottom: 8 }}>
+                  <div>
+                    ✓ <strong>已检测锁定：{checkedCount} 人</strong>（下次自动跳过不重测）
                   </div>
-                  <span className="xfc-progress-text">{probeProgress.message}</span>
+                  <div>
+                    ⏳ <strong>待检测剩余：{uncheckedCount} 人</strong>
+                  </div>
                 </div>
-              ) : null}
-            </section>
 
-            {/* Step 3: Workspace */}
-            <section className="xfc-card">
-              <h3 className="xfc-card-title">
-                <span className="xfc-step-num">3</span>
-                <span>智能筛选、互关白名单与 AI 分类</span>
-              </h3>
-              <div className="xfc-row">
-                <button type="button" className="xfc-btn accent" onClick={openDashboard}>
-                  打开全屏智能管理台 ↗
-                </button>
-                <button
-                  type="button"
-                  className="xfc-btn"
-                  disabled={dataset.accounts.length === 0}
-                  onClick={downloadCsv}
-                >
-                  备份 CSV
-                </button>
-              </div>
-            </section>
+                <div className="xfc-row">
+                  {probeRunning ? (
+                    <button
+                      type="button"
+                      className="xfc-btn"
+                      onClick={() => probeCtrlRef.current?.stop()}
+                    >
+                      暂停（已测标记自动保存）
+                    </button>
+                  ) : uncheckedCount > 0 ? (
+                    <button
+                      type="button"
+                      className="xfc-btn primary"
+                      disabled={totalCount === 0}
+                      onClick={handleStartProbe200}
+                    >
+                      检测下一批（最多 {Math.min(MAX_PROBE_BATCH_SIZE, uncheckedCount)} 人）
+                    </button>
+                  ) : (
+                    <span className="xfc-note" style={{ color: "#059669", fontWeight: 700 }}>
+                      🎉 全部 {checkedCount} 人均已打上「已检测」标记！
+                    </span>
+                  )}
+                </div>
 
-            {/* Step 4: Anti-Ban Hardened Unfollow */}
-            <section className="xfc-card">
-              <h3 className="xfc-card-title">
-                <span className="xfc-step-num">4</span>
-                <span>防封分批取关（待取关队列：{runnableQueue.length} 人）</span>
-              </h3>
-
-              {/* Unfollow Execution Method */}
-              <div className="xfc-pill-group">
-                <label
-                  className={`xfc-pill-choice ${scheduler.unfollow_method === "dom_click" ? "active" : ""}`}
-                >
-                  <input
-                    type="radio"
-                    name="xfc-unfollow-method"
-                    checked={scheduler.unfollow_method === "dom_click"}
-                    disabled={unfollowRunning}
-                    onChange={() =>
-                      void patchScheduler({
-                        unfollow_method: "dom_click" as UnfollowExecutionMethod
-                      })
-                    }
-                  />
-                  <span>🔒 原生 DOM 点击（推荐）</span>
-                </label>
-                <label
-                  className={`xfc-pill-choice ${scheduler.unfollow_method === "rest_api" ? "active" : ""}`}
-                >
-                  <input
-                    type="radio"
-                    name="xfc-unfollow-method"
-                    checked={scheduler.unfollow_method === "rest_api"}
-                    disabled={unfollowRunning}
-                    onChange={() =>
-                      void patchScheduler({
-                        unfollow_method: "rest_api" as UnfollowExecutionMethod
-                      })
-                    }
-                  />
-                  <span>⚡ REST 接口模式</span>
-                </label>
-              </div>
-
-              <div className="xfc-mode-switch">
-                <label className="xfc-check">
-                  <input
-                    type="radio"
-                    name="xfc-mode"
-                    checked={scheduler.mode === "manual"}
-                    disabled={unfollowRunning || autoActive}
-                    onChange={() =>
-                      void patchScheduler({ mode: "manual", auto_status: "manual" })
-                    }
-                  />
-                  <span>手动逐批确认</span>
-                </label>
-                <label className="xfc-check">
-                  <input
-                    type="radio"
-                    name="xfc-mode"
-                    checked={scheduler.mode === "auto"}
-                    disabled={unfollowRunning || autoActive}
-                    onChange={() =>
-                      void patchScheduler({ mode: "auto", auto_status: "paused" })
-                    }
-                  />
-                  <span>定时自动分批</span>
-                </label>
-              </div>
-
-              <div className="xfc-row">
-                <label className="xfc-field">
-                  <span>每批人数</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={30}
-                    disabled={unfollowRunning}
-                    value={scheduler.batch_size}
-                    onChange={(e) =>
-                      void patchScheduler({ batch_size: Number(e.target.value) || 8 })
-                    }
-                  />
-                </label>
-                <label className="xfc-field">
-                  <span>基准间隔(秒)</span>
-                  <input
-                    type="number"
-                    min={3}
-                    disabled={unfollowRunning}
-                    value={scheduler.interval_seconds}
-                    onChange={(e) =>
-                      void patchScheduler({ interval_seconds: Number(e.target.value) || 12 })
-                    }
-                  />
-                </label>
-                <label className="xfc-field">
-                  <span>24h 熔断上限</span>
-                  <input
-                    type="number"
-                    min={5}
-                    max={100}
-                    disabled={unfollowRunning}
-                    value={scheduler.daily_cap}
-                    onChange={(e) =>
-                      void patchScheduler({ daily_cap: Number(e.target.value) || 30 })
-                    }
-                  />
-                </label>
-                {scheduler.mode === "auto" ? (
-                  <label className="xfc-field">
-                    <span>批间隔(小时)</span>
-                    <input
-                      type="number"
-                      min={1}
-                      disabled={unfollowRunning}
-                      value={scheduler.batch_interval_hours}
-                      onChange={(e) =>
-                        void patchScheduler({
-                          batch_interval_hours: Number(e.target.value) || 8
-                        })
-                      }
-                    />
-                  </label>
+                {probeProgress ? (
+                  <div className="xfc-progress">
+                    <div className="xfc-progress-track">
+                      <div
+                        className="xfc-progress-fill"
+                        style={{
+                          width:
+                            totalCount > 0
+                              ? `${Math.min(100, Math.round((checkedCount / totalCount) * 100))}%`
+                              : "0%"
+                        }}
+                      />
+                    </div>
+                    <span className="xfc-progress-text">{probeProgress.message}</span>
+                  </div>
                 ) : null}
-              </div>
 
-              <div className="xfc-row">
-                <label className="xfc-check">
-                  <input
-                    type="checkbox"
-                    disabled={unfollowRunning}
-                    checked={scheduler.human_jitter}
-                    onChange={(e) =>
-                      void patchScheduler({ human_jitter: e.target.checked })
-                    }
-                  />
-                  <span>拟人随机抖动 ({Math.round(scheduler.interval_seconds * 0.85)}~{Math.round(scheduler.interval_seconds * 1.9)}s)</span>
-                </label>
-                <label className="xfc-check">
-                  <input
-                    type="checkbox"
-                    disabled={unfollowRunning}
-                    checked={scheduler.coffee_break}
-                    onChange={(e) =>
-                      void patchScheduler({ coffee_break: e.target.checked })
-                    }
-                  />
-                  <span>每 5~7 人自动停顿休息</span>
-                </label>
-              </div>
-
-              {quota.exhausted ? (
-                <p className="xfc-note" style={{ color: "#dc2626", fontWeight: 700 }}>
-                  🛡 已达 24h 安全熔断上限 ({quota.usedLast24h}/{quota.dailyCap} 人)，预计{" "}
-                  {quota.nextSlotFreeAt
-                    ? new Date(quota.nextSlotFreeAt).toLocaleTimeString()
-                    : "稍后"}{" "}
-                  释放新名额。
-                </p>
-              ) : autoActive && scheduler.next_run_at ? (
-                <p className="xfc-note" style={{ color: "#0369a1", fontWeight: 600 }}>
-                  ⏰ 自动计划护航中 · 下一批预计：{new Date(scheduler.next_run_at).toLocaleString()}
-                </p>
-              ) : null}
-
-              <div className="xfc-row">
-                {unfollowRunning || autoActive ? (
-                  <button
-                    type="button"
-                    className="xfc-btn danger"
-                    onClick={handleStopUnfollowOrAuto}
-                  >
-                    {autoActive ? "停止自动执行计划" : "停止当前批次"}
+                <div className="xfc-wizard-nav">
+                  <button type="button" className="xfc-btn" onClick={() => setStep(1)}>
+                    ← 上一步
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="xfc-btn danger"
-                    disabled={runnableQueue.length === 0 || quota.exhausted}
-                    onClick={() => setConfirmModalOpen(true)}
-                  >
-                    {quota.exhausted
-                      ? "今日 24h 安全额度已满（保护中）"
-                      : scheduler.mode === "auto"
-                        ? "确认并开启防封自动取关"
-                        : `安全执行本批（${effectiveNextCount} 人）`}
+                  <button type="button" className="xfc-btn accent" onClick={() => setStep(3)}>
+                    下一步：挑选要取关的人 →
                   </button>
-                )}
-              </div>
-
-              {unfollowProgress ? (
-                <div className="xfc-progress">
-                  <div className="xfc-progress-track">
-                    <div
-                      className={`xfc-progress-fill ${unfollowProgress.phase === "complete" ? "complete" : unfollowProgress.phase === "error" ? "error" : ""}`}
-                      style={{
-                        width:
-                          unfollowProgress.total && unfollowProgress.current != null
-                            ? `${Math.min(100, Math.round((unfollowProgress.current / unfollowProgress.total) * 100))}%`
-                            : "50%"
-                      }}
-                    />
-                  </div>
-                  <span className="xfc-progress-text">{unfollowProgress.message}</span>
                 </div>
-              ) : null}
-            </section>
+              </section>
+            ) : null}
 
-            {/* Recent Logs */}
-            <div className="xfc-log-box">
-              {logs.length > 0
-                ? logs
-                    .slice(-25)
-                    .map(
-                      (l) =>
-                        `[${new Date(l.at).toLocaleTimeString()}][${l.scope}] ${l.message}`
-                    )
-                    .join("\n")
-                : "[XFC Pro 防封护航] 就绪。默认启用零请求滚动采集 + 原生按钮拟人点击 + 24h 熔断阀。"}
-            </div>
+            {/* STEP 3 */}
+            {step === 3 ? (
+              <section className="xfc-card">
+                <h3 className="xfc-card-title">
+                  <span className="xfc-step-num">3</span>
+                  <span>第三步：按分类挑选要取关的账号</span>
+                </h3>
+                <p className="xfc-note" style={{ marginBottom: 10 }}>
+                  在大屏向导页按 <strong>Web3 / 编程 / 创作者 / 投资 / 金融 / 八卦</strong> 等分类或智能规则一键勾选（当前已选{" "}
+                  <strong>{runnableQueue.length}</strong> 人待取关，白名单保护{" "}
+                  <strong>{whitelistedCount}</strong> 人）。
+                </p>
+                <div className="xfc-row">
+                  <button type="button" className="xfc-btn accent" onClick={openDashboard}>
+                    打开全屏筛选向导页 ↗
+                  </button>
+                </div>
+
+                <div className="xfc-wizard-nav">
+                  <button type="button" className="xfc-btn" onClick={() => setStep(2)}>
+                    ← 上一步
+                  </button>
+                  <button type="button" className="xfc-btn primary" onClick={() => setStep(4)}>
+                    下一步：执行取关 ({runnableQueue.length}) →
+                  </button>
+                </div>
+              </section>
+            ) : null}
+
+            {/* STEP 4 */}
+            {step === 4 ? (
+              <section className="xfc-card">
+                <h3 className="xfc-card-title">
+                  <span className="xfc-step-num">4</span>
+                  <span>第四步：安全分批执行取关</span>
+                </h3>
+
+                <div className="xfc-safety-shield" style={{ marginBottom: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700 }}>
+                    <span>待取关：{runnableQueue.length} 人</span>
+                    <span>
+                      24h 安全额度：{quota.usedLast24h} / {quota.dailyCap} 人
+                    </span>
+                  </div>
+                  <div style={{ opacity: 0.85 }}>
+                    默认采用「原生按钮拟人点击 + 随机停顿」，防封护航已开启。
+                  </div>
+                </div>
+
+                <div className="xfc-row">
+                  {unfollowRunning || autoActive ? (
+                    <button
+                      type="button"
+                      className="xfc-btn danger"
+                      onClick={handleStopUnfollowOrAuto}
+                    >
+                      {autoActive ? "停止自动执行计划" : "停止当前批次"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="xfc-btn danger"
+                      disabled={runnableQueue.length === 0 || quota.exhausted}
+                      onClick={() => setConfirmModalOpen(true)}
+                    >
+                      {quota.exhausted
+                        ? "今日 24h 安全额度已满（明日继续）"
+                        : `开始安全取关本批（${effectiveNextCount} 人）`}
+                    </button>
+                  )}
+                </div>
+
+                {unfollowProgress ? (
+                  <div className="xfc-progress">
+                    <span className="xfc-progress-text">{unfollowProgress.message}</span>
+                  </div>
+                ) : null}
+
+                <details className="xfc-details">
+                  <summary>高级防封参数设置（已配好默认安全值）</summary>
+                  <div className="xfc-row">
+                    <label className="xfc-field">
+                      <span>每批人数</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={30}
+                        disabled={unfollowRunning}
+                        value={scheduler.batch_size}
+                        onChange={(e) =>
+                          void patchScheduler({ batch_size: Number(e.target.value) || 8 })
+                        }
+                      />
+                    </label>
+                    <label className="xfc-field">
+                      <span>间隔(秒)</span>
+                      <input
+                        type="number"
+                        min={3}
+                        disabled={unfollowRunning}
+                        value={scheduler.interval_seconds}
+                        onChange={(e) =>
+                          void patchScheduler({ interval_seconds: Number(e.target.value) || 12 })
+                        }
+                      />
+                    </label>
+                    <label className="xfc-field">
+                      <span>24h 上限</span>
+                      <input
+                        type="number"
+                        min={5}
+                        max={100}
+                        disabled={unfollowRunning}
+                        value={scheduler.daily_cap}
+                        onChange={(e) =>
+                          void patchScheduler({ daily_cap: Number(e.target.value) || 30 })
+                        }
+                      />
+                    </label>
+                  </div>
+                  <div className="xfc-pill-group" style={{ marginTop: 8 }}>
+                    <label
+                      className={`xfc-pill-choice ${scheduler.unfollow_method === "dom_click" ? "active" : ""}`}
+                    >
+                      <input
+                        type="radio"
+                        checked={scheduler.unfollow_method === "dom_click"}
+                        onChange={() =>
+                          void patchScheduler({
+                            unfollow_method: "dom_click" as UnfollowExecutionMethod
+                          })
+                        }
+                      />
+                      <span>🔒 原生拟人点击</span>
+                    </label>
+                    <label
+                      className={`xfc-pill-choice ${scheduler.unfollow_method === "rest_api" ? "active" : ""}`}
+                    >
+                      <input
+                        type="radio"
+                        checked={scheduler.unfollow_method === "rest_api"}
+                        onChange={() =>
+                          void patchScheduler({
+                            unfollow_method: "rest_api" as UnfollowExecutionMethod
+                          })
+                        }
+                      />
+                      <span>⚡ 接口模式</span>
+                    </label>
+                  </div>
+                </details>
+
+                <div className="xfc-wizard-nav">
+                  <button type="button" className="xfc-btn" onClick={() => setStep(3)}>
+                    ← 返回调整名单
+                  </button>
+                </div>
+              </section>
+            ) : null}
           </div>
         </aside>
       ) : null}
@@ -1027,42 +853,24 @@ function FloatingPanelApp() {
       {confirmModalOpen ? (
         <div className="xfc-modal-backdrop">
           <div className="xfc-modal">
-            <h4>确认执行安全分批取关</h4>
+            <h4>确认执行本批安全取关</h4>
             <p className="xfc-note">
-              执行方式：
-              <strong>
-                {scheduler.unfollow_method === "dom_click"
-                  ? "🔒 真·原生 DOM 拟人点击（需保持当前标签页在前台）"
-                  : "⚡ REST 接口调用"}
-              </strong>
-              <br />
-              本批人数：<strong>{effectiveNextCount} 人</strong>（24h 剩余安全额度：{quota.remaining}/
-              {quota.dailyCap} 人）
+              即将取关 <strong>{effectiveNextCount} 人</strong>（24h 剩余额度：{quota.remaining}/
+              {quota.dailyCap} 人，请保持当前页面在前台）：
             </p>
             <ol className="xfc-modal-list">
               {runnableQueue.slice(0, effectiveNextCount).slice(0, 8).map((item) => (
                 <li key={item.account_id}>@{item.screen_name}</li>
               ))}
-              {effectiveNextCount > 8 ? <li>…以及本批其余 {effectiveNextCount - 8} 人</li> : null}
+              {effectiveNextCount > 8 ? <li>…以及其余 {effectiveNextCount - 8} 人</li> : null}
             </ol>
-            {authInfo.loggedUserId &&
-            dataset.source_user_id &&
-            authInfo.loggedUserId !== dataset.source_user_id ? (
-              <p className="xfc-note" style={{ color: "#dc2626", fontWeight: 700 }}>
-                ⚠ 当前登录 X 账号与队列所属账号不一致，已拦截执行！
-              </p>
-            ) : (
-              <p className="xfc-note">
-                ✓ 已通过 twid 登录身份核验 · 白名单硬锁与拟人随机停顿已开启。
-              </p>
-            )}
             <div className="xfc-row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
               <button
                 type="button"
                 className="xfc-btn"
                 onClick={() => setConfirmModalOpen(false)}
               >
-                返回检查
+                取消
               </button>
               <button
                 type="button"
@@ -1077,7 +885,7 @@ function FloatingPanelApp() {
                 }
                 onClick={handleConfirmUnfollow}
               >
-                确认安全取关
+                确认开始
               </button>
             </div>
           </div>

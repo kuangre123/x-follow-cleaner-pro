@@ -186,9 +186,9 @@ export function buildDemoAccounts(sourceUserId = "88482026"): MergedAccount[] {
       followers_count: 82000,
       following_count: 120,
       statuses_count: 5400,
-      last_post_at: daysAgoIso(3),
-      data_status: "ok",
-      fetched_at: nowIso()
+      last_post_at: "",
+      data_status: "",
+      fetched_at: ""
     },
     {
       account_id: "100014",
@@ -200,9 +200,9 @@ export function buildDemoAccounts(sourceUserId = "88482026"): MergedAccount[] {
       followers_count: 45100,
       following_count: 290,
       statuses_count: 3200,
-      last_post_at: daysAgoIso(4),
-      data_status: "ok",
-      fetched_at: nowIso()
+      last_post_at: "",
+      data_status: "",
+      fetched_at: ""
     }
   ];
 
