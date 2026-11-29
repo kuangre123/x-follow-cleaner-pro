@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "X Follow Cleaner Pro — 智能取关与关注管理助手",
   "short_name": "X Cleaner Pro",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "免复制 cURL 自动导出 X/推特关注列表，补全互关/简介/头像，支持匿名活跃探测、永久白名单、AI 领域分类与安全分批取关。",
   "permissions": [
     "storage",

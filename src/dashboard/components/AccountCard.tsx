@@ -5,7 +5,7 @@ import {
   Lock,
   Shield,
   ShieldCheck,
-  Sparkles
+  Tag
 } from "lucide-react";
 import type { MergedAccount, ReviewStatus } from "../../shared/types";
 import { formatCompactNumber, formatShortDate } from "../../shared/utils";
@@ -13,14 +13,18 @@ import { getProbeKind, getProbeStatusLabel } from "../../shared/smart-rules";
 
 interface AccountCardProps {
   account: MergedAccount;
+  availableCategories: string[];
   onReviewChange: (accountId: string, nextStatus: ReviewStatus) => void;
   onToggleWhitelist: (accountId: string, nextWhitelisted: boolean) => void;
+  onCategoryChange: (accountId: string, nextCategory: string) => void;
 }
 
 export const AccountCard = memo(function AccountCard({
   account,
+  availableCategories,
   onReviewChange,
-  onToggleWhitelist
+  onToggleWhitelist,
+  onCategoryChange
 }: AccountCardProps) {
   const [imgError, setImgError] = useState(false);
   const probeKind = getProbeKind(account);
@@ -47,6 +51,11 @@ export const AccountCard = memo(function AccountCard({
           : "bg-rose-50 text-rose-700 border-rose-200";
 
   const initial = (account.name || account.screen_name || "?").slice(0, 1).toUpperCase();
+
+  const categoryOptions =
+    account.ai_category && !availableCategories.includes(account.ai_category)
+      ? [account.ai_category, ...availableCategories]
+      : availableCategories;
 
   return (
     <article
@@ -98,16 +107,26 @@ export const AccountCard = memo(function AccountCard({
                 </span>
               )}
 
-              {/* AI Tag Pill */}
-              {account.ai_category ? (
-                <span
-                  title={account.ai_reason || "AI 自动分类标签"}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-violet-100 text-violet-800 border border-violet-200"
+              {/* Interactive Category Selector Pill */}
+              <label
+                title={account.ai_reason ? `${account.ai_reason}（点击可手动修改分类）` : "点击可修改领域分类"}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-violet-100 hover:bg-violet-200/80 text-violet-900 border border-violet-200 cursor-pointer transition"
+              >
+                <Tag className="w-3 h-3 text-violet-600 shrink-0" />
+                <select
+                  value={account.ai_category || ""}
+                  onChange={(e) => onCategoryChange(account.account_id, e.target.value)}
+                  aria-label="修改账号领域分类"
+                  className="bg-transparent border-0 outline-none cursor-pointer text-[11px] font-semibold text-violet-900 pr-0.5"
                 >
-                  <Sparkles className="w-3 h-3" />
-                  <span>{account.ai_category}</span>
-                </span>
-              ) : null}
+                  {!account.ai_category ? <option value="">未分类</option> : null}
+                  {categoryOptions.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </label>
 
               {/* Probe Status Pill */}
               <span

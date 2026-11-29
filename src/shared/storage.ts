@@ -16,6 +16,10 @@ import type {
   UnfollowSchedulerSettings
 } from "./types";
 import { computeInactiveDays, isNumericId, nowIso, sleep } from "./utils";
+import {
+  classifyAccountWithHeuristics,
+  DEFAULT_AI_CATEGORIES as PRESET_CATEGORIES
+} from "./categories";
 
 export interface RawKVAdapter {
   get<T>(key: string, fallback: T): Promise<T>;
@@ -205,16 +209,7 @@ export const DEFAULT_SCHEDULER_SETTINGS: UnfollowSchedulerSettings = {
   updated_at: ""
 };
 
-export const DEFAULT_AI_CATEGORIES = [
-  "AI / 科技",
-  "开发 / 开源",
-  "Web3 / 加密",
-  "设计 / 创作者",
-  "投资 / 商业",
-  "新闻 / 媒体",
-  "营销 / 抽奖号",
-  "日常 / 兴趣"
-];
+export const DEFAULT_AI_CATEGORIES: string[] = [...PRESET_CATEGORIES];
 
 export const DEFAULT_AI_SETTINGS: AiProviderSettings = {
   provider: "openai",
@@ -353,6 +348,24 @@ export async function upsertBaseAccounts(
 
   if (zeroTweetProbes.length > 0) {
     await saveProbeResults(sourceUserId, zeroTweetProbes);
+  }
+
+  // Automatically tag newly exported accounts with instant local heuristics so categories are ready immediately!
+  const existingAiEnv = await activeAdapter.get<MapEnvelope<AiTagRecord>>(
+    STORAGE_KEYS.aiTagStore(sourceUserId),
+    { updated_at: "", values: {} }
+  );
+  const autoTags: Array<{ account_id: string } & AiTagRecord> = [];
+  for (const item of incoming) {
+    const id = String(item.account_id || "").trim();
+    if (!isNumericId(id) || existingAiEnv.values?.[id]?.category) continue;
+    autoTags.push({
+      account_id: id,
+      ...classifyAccountWithHeuristics(item)
+    });
+  }
+  if (autoTags.length > 0) {
+    await saveAiTags(sourceUserId, autoTags);
   }
 
   return next;
@@ -564,12 +577,17 @@ export async function loadDataset(sourceUserId = ""): Promise<DatasetSnapshot> {
 
   const whitelistSet = new Set(Array.isArray(whitelistArr) ? whitelistArr.map(String) : []);
   const nowMs = Date.now();
+  const backfillTags: Array<{ account_id: string } & AiTagRecord> = [];
 
   const accounts: MergedAccount[] = base.accounts.map((acc) => {
     const id = String(acc.account_id);
     const probe = probeEnv.values?.[id];
     const history = historyEnv.values?.[id];
-    const ai = aiEnv.values?.[id];
+    let ai = aiEnv.values?.[id];
+    if (!ai?.category) {
+      ai = classifyAccountWithHeuristics(acc);
+      backfillTags.push({ account_id: id, ...ai });
+    }
     const isWhitelisted = whitelistSet.has(id);
     const isProcessed =
       history?.unfollow_status === "success" || Boolean(history?.unfollowed_at);
@@ -622,6 +640,10 @@ export async function loadDataset(sourceUserId = ""): Promise<DatasetSnapshot> {
       .filter(Boolean)
       .sort()
       .at(-1) || nowIso();
+
+  if (backfillTags.length > 0) {
+    await saveAiTags(resolvedSource, backfillTags);
+  }
 
   return {
     schema_version: "x-follow-cleaner-pro-v4",
@@ -897,13 +919,14 @@ export async function loadAiSettings(): Promise<AiProviderSettings> {
     STORAGE_KEYS.AI_SETTINGS,
     {}
   );
+  const custom = Array.isArray(stored.categories) ? stored.categories : [];
+  const mergedCategories = Array.from(
+    new Set([...DEFAULT_AI_CATEGORIES, ...custom.filter(Boolean)])
+  );
   return {
     ...DEFAULT_AI_SETTINGS,
     ...stored,
-    categories:
-      Array.isArray(stored.categories) && stored.categories.length
-        ? stored.categories
-        : [...DEFAULT_AI_CATEGORIES]
+    categories: mergedCategories
   };
 }
 

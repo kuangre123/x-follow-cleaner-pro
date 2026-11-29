@@ -277,9 +277,49 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
     expect(normalized.accounts.find((a) => a.account_id === "1")?.whitelisted).toBe(true);
     expect(normalized.accounts.find((a) => a.account_id === "1")?.followed_by).toBe(true);
 
-    // AI heuristic classification check
-    expect(classifyAccountWithHeuristics(updated777.accounts[0]).category).toBe("开发 / 开源");
-    expect(classifyAccountWithHeuristics(updated777.accounts[1]).category).toBe("营销 / 抽奖号");
+    // Automatic out-of-the-box classification + 12-category heuristic checks
+    expect(updated777.accounts[0].ai_category).toBe("编程 / 开发");
+    expect(updated777.accounts[1].ai_category).toBe("福利 / 营销号");
+    expect(
+      classifyAccountWithHeuristics({
+        name: "Solana Builder",
+        screen_name: "sol_defi",
+        bio: "Onchain DeFi & Web3 protocol",
+        followers_count: 1000,
+        following_count: 200,
+        default_profile_image: false
+      }).category
+    ).toBe("Web3 / 加密");
+    expect(
+      classifyAccountWithHeuristics({
+        name: "吃瓜君",
+        screen_name: "melon_daily",
+        bio: "每日全网热搜吃瓜八卦与沙雕段子",
+        followers_count: 5000,
+        following_count: 100,
+        default_profile_image: false
+      }).category
+    ).toBe("吃瓜 / 八卦");
+    expect(
+      classifyAccountWithHeuristics({
+        name: "美股量化",
+        screen_name: "quant_us",
+        bio: "专注美股期权与二级市场价值投资",
+        followers_count: 3000,
+        following_count: 150,
+        default_profile_image: false
+      }).category
+    ).toBe("投资 / 交易");
+    expect(
+      classifyAccountWithHeuristics({
+        name: "宏观笔记",
+        screen_name: "macro_fx",
+        bio: "美联储利率、外汇与宏观经济财报分析",
+        followers_count: 8000,
+        following_count: 200,
+        default_profile_image: false
+      }).category
+    ).toBe("金融 / 宏观");
 
     const oneWayFiltered = filterAndSortAccounts(updated777.accounts, {
       ...DEFAULT_FILTERS,

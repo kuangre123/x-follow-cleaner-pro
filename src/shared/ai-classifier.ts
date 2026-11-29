@@ -14,106 +14,11 @@ import {
   releaseTaskLease,
   saveAiTags
 } from "./storage";
+import { classifyAccountWithHeuristics } from "./categories";
 import { nowIso } from "./utils";
 import type { TaskController } from "./engines";
 
-interface HeuristicRule {
-  category: string;
-  keywords: RegExp;
-  reasonLabel: string;
-}
-
-const HEURISTIC_RULES: HeuristicRule[] = [
-  {
-    category: "营销 / 抽奖号",
-    keywords:
-      /\b(giveaway|airdrop hunter|follow back|f4f|promo|dm for promo|betting|casino|18\+|nsfw)\b|抽奖|福利姬|互关互粉|商务合作私信|带单|返佣|代投|刷粉/i,
-    reasonLabel: "简介命中抽奖/互粉/营销推广特征词"
-  },
-  {
-    category: "AI / 科技",
-    keywords:
-      /\b(ai|llm|agi|gpt|openai|anthropic|deepmind|machine learning|deep learning|neural|robotics|agentic|genai|transformer)\b|人工智能|大模型|机器学习|具身智能|算法/i,
-    reasonLabel: "简介包含 AI / 大模型 / 前沿科技关键词"
-  },
-  {
-    category: "开发 / 开源",
-    keywords:
-      /\b(developer|software engineer|frontend|backend|fullstack|rust|golang|typescript|react|nextjs|open source|oss|github|linux|devops|indie hacker)\b|程序员|独立开发者|前端|后端|全栈|开源/i,
-    reasonLabel: "简介包含软件工程 / 开源 / 独立开发关键词"
-  },
-  {
-    category: "Web3 / 加密",
-    keywords:
-      /\b(web3|crypto|bitcoin|btc|eth|ethereum|solana|defi|nft|onchain|dao|degen|blockchain|zk|layer2)\b|区块链|加密|币圈|链上|空投/i,
-    reasonLabel: "简介包含 Web3 / 加密资产 / 链上生态关键词"
-  },
-  {
-    category: "设计 / 创作者",
-    keywords:
-      /\b(designer|ui\/ux|figma|illustrator|artist|3d|blender|photographer|youtuber|podcast|writer|creator)\b|设计师|插画|摄影|播客|博主|创作者|动画/i,
-    reasonLabel: "简介包含设计 / 视觉艺术 / 内容创作关键词"
-  },
-  {
-    category: "投资 / 商业",
-    keywords:
-      /\b(vc|venture capital|investor|angel investor|founder|ceo|macro|stocks|trading|quant|nasdaq|finance|saas)\b|投资人|创始人|美股|量化|宏观|创业|财经/i,
-    reasonLabel: "简介包含创投 / 金融交易 / 商业管理关键词"
-  },
-  {
-    category: "新闻 / 媒体",
-    keywords:
-      /\b(news|journalist|reporter|media|press|breaking|official|digest|magazine|daily)\b|新闻|媒体|资讯|日报|官方账号|记者/i,
-    reasonLabel: "简介包含媒体资讯 / 官方播报特征"
-  }
-];
-
-export function classifyAccountWithHeuristics(
-  account: Pick<
-    MergedAccount,
-    | "name"
-    | "screen_name"
-    | "bio"
-    | "followers_count"
-    | "following_count"
-    | "default_profile_image"
-  >
-): AiTagRecord {
-  const combined = `${account.name || ""} @${account.screen_name || ""} ${account.bio || ""}`;
-
-  // Ratio anomaly check for follow-for-follow / spam accounts
-  const followers = account.followers_count ?? 0;
-  const following = account.following_count ?? 0;
-  if (following > 2000 && followers < 120 && (!account.bio || account.default_profile_image)) {
-    return {
-      category: "营销 / 抽奖号",
-      confidence: 0.78,
-      reason: `关注 ${following} 人但粉丝仅 ${followers} 人，疑似批量关注营销/小号`,
-      source: "heuristic",
-      tagged_at: nowIso()
-    };
-  }
-
-  for (const rule of HEURISTIC_RULES) {
-    if (rule.keywords.test(combined)) {
-      return {
-        category: rule.category,
-        confidence: 0.82,
-        reason: rule.reasonLabel,
-        source: "heuristic",
-        tagged_at: nowIso()
-      };
-    }
-  }
-
-  return {
-    category: "日常 / 兴趣",
-    confidence: 0.6,
-    reason: account.bio ? "个人日常动态或综合兴趣账号" : "未填写简介，归为日常/未分类",
-    source: "heuristic",
-    tagged_at: nowIso()
-  };
-}
+export { classifyAccountWithHeuristics };
 
 function extractJsonArrayFromText(raw: string): Array<{
   id: string;
@@ -147,7 +52,7 @@ export async function classifyBatchWithLlm(
 ): Promise<Array<{ account_id: string } & AiTagRecord>> {
   const apiKey = String(settings.api_key || "").trim();
   if (!apiKey) {
-    throw new Error("请先在 AI 设置中填写有效的 API Key，或使用「免 Key 本地快速分类」。");
+    throw new Error("请先在 AI 设置中填写有效的 API Key，或直接使用内置自动分类。");
   }
 
   const categories =
@@ -164,7 +69,7 @@ export async function classifyBatchWithLlm(
   }));
 
   const systemPrompt = [
-    "你是一个专业的社交媒体账号分类助手。",
+    "你是一个专业的社交媒体账号领域分类助手。",
     `请将每个 X (Twitter) 账号归入以下唯一分类之一：${categories.join("、")}。`,
     "严格返回 JSON 对象：{\"items\": [{\"id\": \"账号id\", \"category\": \"上述分类之一\", \"reason\": \"15字以内简短中文理由\"}]}，不要输出多余解释。"
   ].join("\n");
@@ -275,14 +180,17 @@ export async function runAiClassification(options: {
   );
 
   try {
-    const targets = options.overwriteExisting
-      ? dataset.accounts
-      : dataset.accounts.filter((a) => !a.ai_category);
+    const targets =
+      options.mode === "llm" && !options.overwriteExisting
+        ? dataset.accounts.filter((a) => a.ai_source !== "llm" && a.ai_source !== "manual")
+        : options.overwriteExisting
+          ? dataset.accounts
+          : dataset.accounts.filter((a) => !a.ai_category || a.ai_source === "heuristic");
 
     if (targets.length === 0) {
-      onProgressSafe(options.onProgress, {
+      options.onProgress?.({
         phase: "complete",
-        message: "所有账号均已完成分类（勾选「覆盖已有分类」可重新打标）",
+        message: "所有账号均已由大模型或手动分类完成（勾选「覆盖已有分类」可重跑）",
         current: dataset.accounts.length,
         total: dataset.accounts.length
       });
@@ -298,12 +206,12 @@ export async function runAiClassification(options: {
       await appendLog(
         "info",
         "AIClassifier",
-        `本地规则引擎已完成 ${tags.length} 个账号的秒级分类。`,
+        `本地规则引擎已完成 ${tags.length} 个账号的领域重分类。`,
         sourceUserId
       );
-      onProgressSafe(options.onProgress, {
+      options.onProgress?.({
         phase: "complete",
-        message: `本地快速分类完成！共标记 ${tags.length} 个账号`,
+        message: `本地快速分类完成！已更新 ${tags.length} 个账号`,
         current: tags.length,
         total: targets.length
       });
@@ -314,9 +222,9 @@ export async function runAiClassification(options: {
     const batchSize = Math.min(40, Math.max(5, Number(aiSettings.batch_size || 25)));
     let completed = 0;
 
-    onProgressSafe(options.onProgress, {
+    options.onProgress?.({
       phase: "start",
-      message: `正在调用 ${aiSettings.provider === "gemini" ? "Gemini" : aiSettings.model} 分批语义打标（共 ${targets.length} 人）…`,
+      message: `正在调用 ${aiSettings.provider === "gemini" ? "Gemini" : aiSettings.model} 深度语义打标（共 ${targets.length} 人）…`,
       current: 0,
       total: targets.length
     });
@@ -346,9 +254,9 @@ export async function runAiClassification(options: {
       await saveAiTags(sourceUserId, chunkTags);
       completed += chunkTags.length;
 
-      onProgressSafe(options.onProgress, {
+      options.onProgress?.({
         phase: completed >= targets.length ? "complete" : "progress",
-        message: `AI 分类进度 ${completed}/${targets.length}…`,
+        message: `AI 深度分类进度 ${completed}/${targets.length}…`,
         current: completed,
         total: targets.length
       });
@@ -364,11 +272,4 @@ export async function runAiClassification(options: {
   } finally {
     await releaseTaskLease(lease);
   }
-}
-
-function onProgressSafe(
-  cb: ((u: ProgressUpdate) => void) | undefined,
-  u: ProgressUpdate
-): void {
-  cb?.(u);
 }

@@ -110,7 +110,8 @@ export const SMART_PRESET_RULES: SmartPresetRule[] = [
       !acc.whitelisted &&
       !acc.followed_by &&
       acc.review_status !== "done" &&
-      (acc.ai_category === "营销 / 抽奖号" ||
+      (acc.ai_category === "福利 / 营销号" ||
+        acc.ai_category === "营销 / 抽奖号" ||
         ((acc.following_count ?? 0) >= 1500 && (acc.followers_count ?? 0) < 150))
   }
 ];

@@ -29,17 +29,21 @@ import type {
 import {
   clearActiveAccountData,
   createEmptyDataset,
+  DEFAULT_AI_CATEGORIES,
   DEFAULT_SCHEDULER_SETTINGS,
   getStorageAdapter,
+  loadAiSettings,
   loadDataset,
   loadSchedulerSettings,
   rebuildUnfollowQueue,
   restoreFullDatasetFromAccounts,
+  saveAiTags,
   saveReviewChanges,
   updateWhitelist
 } from "../shared/storage";
 import { computeRolling24hQuota } from "../shared/anti-ban";
 import {
+  nowIso,
   normalizeCsvRowsToAccounts,
   parseCSV,
   toCSV
@@ -66,6 +70,9 @@ interface UndoSnapshot {
 export function DashboardApp() {
   const [dataset, setDataset] = useState<DatasetSnapshot>(() => createEmptyDataset());
   const [dailyCap, setDailyCap] = useState<number>(DEFAULT_SCHEDULER_SETTINGS.daily_cap);
+  const [availableCategories, setAvailableCategories] = useState<string[]>(() => [
+    ...DEFAULT_AI_CATEGORIES
+  ]);
   const [filters, setFilters] = useState<FilterCriteria>(DEFAULT_FILTERS);
   const deferredFilters = useDeferredValue(filters);
 
@@ -84,8 +91,9 @@ export function DashboardApp() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const reload = useCallback(async () => {
-    const ds = await loadDataset();
+    const [ds, aiCfg] = await Promise.all([loadDataset(), loadAiSettings()]);
     setDataset(ds);
+    setAvailableCategories(aiCfg.categories);
     if (ds.source_user_id) {
       const sched = await loadSchedulerSettings(ds.source_user_id);
       setDailyCap(sched.daily_cap);
@@ -111,6 +119,9 @@ export function DashboardApp() {
     let done = 0;
     let aiTagged = 0;
     const categoryCounts = new Map<string, number>();
+    for (const preset of availableCategories) {
+      categoryCounts.set(preset, 0);
+    }
 
     for (const acc of accounts) {
       if (acc.followed_by) mutuals += 1;
@@ -135,9 +146,9 @@ export function DashboardApp() {
       toRemove,
       done,
       aiTagged,
-      categories: Array.from(categoryCounts.entries()).sort((a, b) => b[1] - a[1])
+      categories: Array.from(categoryCounts.entries())
     };
-  }, [accounts]);
+  }, [accounts, availableCategories]);
 
   const filtered = useMemo(
     () => filterAndSortAccounts(accounts, deferredFilters),
@@ -181,6 +192,25 @@ export function DashboardApp() {
           ? "已加入永久白名单，自动锁定为「保留」并从任何取关队列排除。"
           : "已移出永久白名单。"
       );
+      await reload();
+    },
+    [dataset.source_user_id, reload]
+  );
+
+  const handleCategoryChange = useCallback(
+    async (accountId: string, nextCategory: string) => {
+      if (!dataset.source_user_id || !nextCategory) return;
+      await saveAiTags(dataset.source_user_id, [
+        {
+          account_id: accountId,
+          category: nextCategory,
+          confidence: 1,
+          reason: "手动修改分类",
+          source: "manual",
+          tagged_at: nowIso()
+        }
+      ]);
+      setBanner(`已将该账号分类修改为「${nextCategory}」。`);
       await reload();
     },
     [dataset.source_user_id, reload]
@@ -813,6 +843,45 @@ export function DashboardApp() {
             </label>
           </div>
 
+          {/* Category Quick Pills */}
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 text-xs">
+            <span className="text-slate-400 font-medium mr-1">领域快筛：</span>
+            <button
+              type="button"
+              onClick={() => {
+                setFilters((p) => ({ ...p, aiCategory: "all" }));
+                setPage(1);
+              }}
+              className={`px-2.5 py-1 rounded-full border font-medium transition cursor-pointer ${
+                filters.aiCategory === "all"
+                  ? "bg-violet-600 text-white border-violet-600"
+                  : "bg-violet-50/50 text-slate-700 border-slate-200 hover:bg-violet-50"
+              }`}
+            >
+              全部 ({stats.total})
+            </button>
+            {stats.categories.map(([cat, cnt]) => {
+              const active = filters.aiCategory === cat;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => {
+                    setFilters((p) => ({ ...p, aiCategory: active ? "all" : cat }));
+                    setPage(1);
+                  }}
+                  className={`px-2.5 py-1 rounded-full border font-medium transition cursor-pointer ${
+                    active
+                      ? "bg-violet-600 text-white border-violet-600"
+                      : "bg-white text-slate-700 border-slate-200 hover:border-violet-300 hover:bg-violet-50/40"
+                  }`}
+                >
+                  {cat} ({cnt})
+                </button>
+              );
+            })}
+          </div>
+
           {/* Quick Filter Chips */}
           <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
             <span className="text-slate-400 font-medium">快捷筛选：</span>
@@ -931,8 +1000,10 @@ export function DashboardApp() {
                 <AccountCard
                   key={acc.account_id}
                   account={acc}
+                  availableCategories={availableCategories}
                   onReviewChange={handleReviewChange}
                   onToggleWhitelist={handleToggleWhitelist}
+                  onCategoryChange={handleCategoryChange}
                 />
               ))}
             </div>
