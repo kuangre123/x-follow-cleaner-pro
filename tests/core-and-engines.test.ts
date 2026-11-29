@@ -1,0 +1,613 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  createMemoryAdapter,
+  loadDataset,
+  loadSchedulerSettings,
+  loadUnfollowQueue,
+  rebuildUnfollowQueue,
+  restoreFullDatasetFromAccounts,
+  saveReviewChanges,
+  saveSchedulerSettings,
+  setStorageAdapter,
+  updateWhitelist,
+  upsertBaseAccounts
+} from "../src/shared/storage";
+import {
+  extractBottomCursor,
+  extractUsersFromFollowingPayload,
+  parseFollowingTemplateFromCurl,
+  parseFollowingTemplateFromRequest,
+  parsePublicProfileHtml
+} from "../src/shared/x-parser";
+import {
+  normalizeCsvRowsToAccounts,
+  parseCSV,
+  snowflakeToDate,
+  toCSV
+} from "../src/shared/utils";
+import { classifyAccountWithHeuristics } from "../src/shared/ai-classifier";
+import { filterAndSortAccounts, DEFAULT_FILTERS, SMART_PRESET_RULES } from "../src/shared/smart-rules";
+import {
+  runPassiveScrollExport,
+  runUnfollowBatch,
+  TaskController,
+  type PageRpcBridge
+} from "../src/shared/engines";
+import {
+  computeHumanizedDelayMs,
+  computeRolling24hQuota,
+  evaluateSafetyPosture
+} from "../src/shared/anti-ban";
+
+describe("X Follow Cleaner Pro — Core & Engines", () => {
+  beforeEach(() => {
+    setStorageAdapter(createMemoryAdapter());
+  });
+
+  it("decodes Snowflake IDs and strips secrets when capturing Following templates", () => {
+    // 1750000000000000000 => Jan 2024
+    const dt = snowflakeToDate("1750000000000000000");
+    expect(dt).not.toBeNull();
+    expect(dt!.getUTCFullYear()).toBe(2024);
+
+    const url =
+      'https://x.com/i/api/graphql/AbCdEf123/Following?variables=%7B%22userId%22%3A%22998877%22%2C%22count%22%3A20%2C%22cursor%22%3A%22old_cur%22%7D&features=%7B%22rweb%22%3Atrue%7D';
+    const tpl = parseFollowingTemplateFromRequest(url, {
+      authorization: "Bearer test-token",
+      cookie: "auth_token=SECRET; ct0=CSRF_SECRET",
+      "x-csrf-token": "CSRF_SECRET",
+      "x-client-transaction-id": "tx-123"
+    });
+
+    expect(tpl).not.toBeNull();
+    expect(tpl!.query_id).toBe("AbCdEf123");
+    expect(tpl!.source_user_id).toBe("998877");
+    expect(tpl!.variables.cursor).toBeUndefined();
+    expect(tpl!.headers.cookie).toBeUndefined();
+    expect(tpl!.headers["x-csrf-token"]).toBeUndefined();
+    expect(tpl!.headers["x-client-transaction-id"]).toBe("tx-123");
+
+    const curlText = `curl '${url}' -H 'authorization: Bearer curl-token' -H 'cookie: secret=1'`;
+    const fromCurl = parseFollowingTemplateFromCurl(curlText);
+    expect(fromCurl.capture_method).toBe("manual_curl");
+    expect(fromCurl.source_user_id).toBe("998877");
+  });
+
+  it("extracts rich Following fields (mutual followed_by, bio, avatar, statuses_count) and cursor", () => {
+    const mockGraphql = {
+      data: {
+        user: {
+          result: {
+            timeline: {
+              timeline: {
+                instructions: [
+                  {
+                    entries: [
+                      {
+                        content: {
+                          itemContent: {
+                            user_results: {
+                              result: {
+                                __typename: "User",
+                                rest_id: "1001",
+                                is_blue_verified: true,
+                                core: { screen_name: "alice_ai", name: "Alice AI" },
+                                avatar: {
+                                  image_url: "https://pbs.twimg.com/profile_images/1/pic_normal.jpg"
+                                },
+                                profile_bio: { description: "LLM & Robotics Researcher" },
+                                relationship_perspectives: { followed_by: true },
+                                relationship_counts: { followers: 12000, following: 300 },
+                                tweet_counts: { tweets: 450 }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      {
+                        content: {
+                          itemContent: {
+                            user_results: {
+                              result: {
+                                __typename: "User",
+                                rest_id: "1002",
+                                legacy: {
+                                  screen_name: "zero_lurker",
+                                  name: "Silent User",
+                                  description: "",
+                                  followed_by: false,
+                                  followers_count: 2,
+                                  friends_count: 900,
+                                  statuses_count: 0,
+                                  default_profile_image: true
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      {
+                        content: {
+                          cursorType: "Bottom",
+                          value: "1899999999|0"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    };
+
+    const users = extractUsersFromFollowingPayload(mockGraphql);
+    expect(users).toHaveLength(2);
+    expect(users[0]).toMatchObject({
+      account_id: "1001",
+      screen_name: "alice_ai",
+      followed_by: true,
+      bio: "LLM & Robotics Researcher",
+      followers_count: 12000,
+      statuses_count: 450
+    });
+    expect(users[0].avatar_url).toContain("_bigger.jpg");
+    expect(users[1]).toMatchObject({
+      account_id: "1002",
+      followed_by: false,
+      statuses_count: 0,
+      default_profile_image: true
+    });
+    expect(extractBottomCursor(mockGraphql)).toBe("1899999999|0");
+  });
+
+  it("parses public profile HTML while ignoring nested quoted tweets and preferring own posts over reposts", () => {
+    const htmlWithQuoteAndRepost = `
+      <html><body>
+        <article>
+          <a href="/other_viral_author/status/1950000000000000000">Reposted newer tweet</a>
+        </article>
+        <article>
+          <a href="/target_dev/status/1800000000000000000">Own post</a>
+          <div class="quote">
+            <article>
+              <a href="/target_dev/status/1990000000000000000">Nested quoted tweet should be ignored!</a>
+            </article>
+          </div>
+        </article>
+      </body></html>
+    `;
+
+    const parsed = parsePublicProfileHtml(htmlWithQuoteAndRepost, "target_dev");
+    expect(parsed.data_status).toBe("ok");
+    // Should pick 1800000000000000000 (own post), NOT 1990000000000000000 (nested quote) or repost!
+    expect(parsed.last_post_id).toBe("1800000000000000000");
+    expect(parsed.is_repost_only).toBe(false);
+
+    const suspendedHtml = `<html><body><div>Account suspended</div></body></html>`;
+    expect(parsePublicProfileHtml(suspendedHtml, "someone").data_status).toBe("suspended");
+  });
+
+  it("enforces multi-account isolation, auto-marks 0-tweet accounts, and guards whitelisted users", async () => {
+    await upsertBaseAccounts("777", [
+      {
+        account_id: "1",
+        screen_name: "friend_mutual",
+        name: "Friend",
+        profile_url: "https://x.com/friend_mutual",
+        avatar_url: "",
+        bio: "Open source TypeScript dev",
+        followed_by: true,
+        is_blue_verified: false,
+        verified_type: "",
+        followers_count: 500,
+        following_count: 300,
+        statuses_count: 120,
+        account_created_at: "",
+        protected: false,
+        default_profile_image: false
+      },
+      {
+        account_id: "2",
+        screen_name: "ghost_zero",
+        name: "Ghost",
+        profile_url: "https://x.com/ghost_zero",
+        avatar_url: "",
+        bio: "Daily giveaway follow back",
+        followed_by: false,
+        is_blue_verified: false,
+        verified_type: "",
+        followers_count: 5,
+        following_count: 3000,
+        statuses_count: 0,
+        account_created_at: "",
+        protected: false,
+        default_profile_image: true
+      }
+    ]);
+
+    // Second isolated account
+    await upsertBaseAccounts("888", [
+      {
+        account_id: "9",
+        screen_name: "other_acc",
+        name: "Other",
+        profile_url: "https://x.com/other_acc",
+        avatar_url: "",
+        bio: "",
+        followed_by: false,
+        is_blue_verified: false,
+        verified_type: "",
+        followers_count: 10,
+        following_count: 10,
+        statuses_count: 5,
+        account_created_at: "",
+        protected: false,
+        default_profile_image: false
+      }
+    ]);
+
+    const ds777 = await loadDataset("777");
+    expect(ds777.accounts).toHaveLength(2);
+    // 0-tweet account auto-probed as empty_timeline!
+    expect(ds777.accounts.find((a) => a.account_id === "2")?.data_status).toBe("empty_timeline");
+
+    // Whitelist friend_mutual via Smart Rule #1
+    const protectRule = SMART_PRESET_RULES.find((r) => r.id === "protect_mutuals")!;
+    const mutualIds = ds777.accounts.filter(protectRule.match).map((a) => a.account_id);
+    expect(mutualIds).toEqual(["1"]);
+    await updateWhitelist("777", mutualIds, true);
+
+    // Attempt to mark both as 'remove' -> whitelisted #1 MUST stay 'keep'!
+    await saveReviewChanges("777", [
+      { account_id: "1", review_status: "remove" },
+      { account_id: "2", review_status: "remove" }
+    ]);
+    const queueRes = await rebuildUnfollowQueue("777");
+    expect(queueRes.queued).toBe(1);
+    expect(queueRes.queue[0].account_id).toBe("2");
+
+    // CSV round-trip compatibility + legacy 20-column CSV import check
+    const updated777 = await loadDataset("777");
+    const csv = toCSV(updated777.accounts, "777");
+    const parsedRows = parseCSV(csv);
+    const normalized = normalizeCsvRowsToAccounts(parsedRows);
+    expect(normalized.sourceUserId).toBe("777");
+    expect(normalized.accounts.find((a) => a.account_id === "1")?.whitelisted).toBe(true);
+    expect(normalized.accounts.find((a) => a.account_id === "1")?.followed_by).toBe(true);
+
+    // AI heuristic classification check
+    expect(classifyAccountWithHeuristics(updated777.accounts[0]).category).toBe("开发 / 开源");
+    expect(classifyAccountWithHeuristics(updated777.accounts[1]).category).toBe("营销 / 抽奖号");
+
+    const oneWayFiltered = filterAndSortAccounts(updated777.accounts, {
+      ...DEFAULT_FILTERS,
+      relationship: "one_way"
+    });
+    expect(oneWayFiltered.map((a) => a.account_id)).toEqual(["2"]);
+  });
+
+  it("executes batch unfollow safely, blocks account mismatch, locks completed items, and defers on 429", async () => {
+    await restoreFullDatasetFromAccounts("555001", [
+      {
+        source_user_id: "555001",
+        account_id: "201",
+        screen_name: "dormant_1",
+        name: "Dormant 1",
+        profile_url: "https://x.com/dormant_1",
+        avatar_url: "",
+        bio: "",
+        followed_by: false,
+        whitelisted: false,
+        ai_category: "",
+        ai_reason: "",
+        ai_source: "",
+        is_blue_verified: false,
+        verified_type: "",
+        followers_count: 10,
+        following_count: 10,
+        statuses_count: 0,
+        account_created_at: "",
+        protected: false,
+        default_profile_image: false,
+        last_post_at: "",
+        inactive_days: null,
+        last_post_id: "",
+        last_post_url: "",
+        data_status: "empty_timeline",
+        fetched_at: new Date().toISOString(),
+        review_status: "remove",
+        unfollow_status: "",
+        unfollowed_at: "",
+        unfollow_http_status: "",
+        unfollow_error: "",
+        unfollow_attempt_count: 0,
+        unfollow_started_at: ""
+      },
+      {
+        source_user_id: "555001",
+        account_id: "202",
+        screen_name: "dormant_2",
+        name: "Dormant 2",
+        profile_url: "https://x.com/dormant_2",
+        avatar_url: "",
+        bio: "",
+        followed_by: false,
+        whitelisted: false,
+        ai_category: "",
+        ai_reason: "",
+        ai_source: "",
+        is_blue_verified: false,
+        verified_type: "",
+        followers_count: 10,
+        following_count: 10,
+        statuses_count: 0,
+        account_created_at: "",
+        protected: false,
+        default_profile_image: false,
+        last_post_at: "",
+        inactive_days: null,
+        last_post_id: "",
+        last_post_url: "",
+        data_status: "empty_timeline",
+        fetched_at: new Date().toISOString(),
+        review_status: "remove",
+        unfollow_status: "",
+        unfollowed_at: "",
+        unfollow_http_status: "",
+        unfollow_error: "",
+        unfollow_attempt_count: 0,
+        unfollow_started_at: ""
+      }
+    ]);
+
+    // 1. Account mismatch must be blocked!
+    const wrongAccountRpc: PageRpcBridge = {
+      async getAuthState() {
+        return { authenticated: true, loggedUserId: "999999", screenName: "wrong_user" };
+      },
+      async fetchFollowingPage() {
+        throw new Error("unused");
+      },
+      async destroyFriendship() {
+        return { ok: true, status: 200, bodyText: "{}" };
+      }
+    };
+
+    await expect(
+      runUnfollowBatch({
+        sourceUserId: "555001",
+        rpc: wrongAccountRpc,
+        controller: new TaskController(),
+        jitterVerifyLease: false
+      })
+    ).rejects.toThrow(/防串号拦截/);
+
+    // 2. Auto-mode 429 rate-limit deferral on second user after first succeeds
+    await saveSchedulerSettings({ mode: "auto", auto_status: "running", batch_interval_hours: 4 }, "555001");
+    let callCount = 0;
+    const rateLimitedRpc: PageRpcBridge = {
+      async getAuthState() {
+        return { authenticated: true, loggedUserId: "555001", screenName: "owner" };
+      },
+      async fetchFollowingPage() {
+        throw new Error("unused");
+      },
+      async destroyFriendship({ targetUserId }) {
+        callCount += 1;
+        if (targetUserId === "201") {
+          return { ok: true, status: 200, bodyText: '{"id":201}' };
+        }
+        return {
+          ok: false,
+          status: 429,
+          bodyText: '{"errors":[{"code":88,"message":"Rate limit exceeded"}]}'
+        };
+      }
+    };
+
+    await expect(
+      runUnfollowBatch({
+        sourceUserId: "555001",
+        batchSize: 2,
+        intervalMs: 1000,
+        humanJitter: false,
+        coffeeBreak: false,
+        unfollowMethod: "rest_api",
+        deferMs: 3600_000,
+        mode: "auto",
+        rpc: rateLimitedRpc,
+        controller: new TaskController(),
+        jitterVerifyLease: false
+      })
+    ).rejects.toThrow(/自动批次已安全延后/);
+
+    expect(callCount).toBe(2);
+
+    // Verify 201 is permanently marked 'done' and removed from queue, while 202 remains scheduled!
+    const afterDs = await loadDataset("555001");
+    expect(afterDs.accounts.find((a) => a.account_id === "201")?.review_status).toBe("done");
+    const remainingQueue = await loadUnfollowQueue("555001");
+    expect(remainingQueue.map((q) => q.account_id)).toEqual(["202"]);
+
+    const sched = await loadSchedulerSettings("555001");
+    expect(sched.auto_status).toBe("scheduled");
+    expect(sched.next_run_at).not.toBe("");
+  });
+
+  it("enforces 24h rolling safety cap, native DOM-click mode, humanized jitter, and zero-API passive scroll", async () => {
+    const now = Date.now();
+    const quota = computeRolling24hQuota(
+      [
+        { unfollow_status: "success", unfollowed_at: new Date(now - 2 * 3600_000).toISOString() },
+        { unfollow_status: "success", unfollowed_at: new Date(now - 5 * 3600_000).toISOString() },
+        // Older than 24h -> must NOT count toward rolling 24h quota!
+        { unfollow_status: "success", unfollowed_at: new Date(now - 26 * 3600_000).toISOString() }
+      ],
+      2,
+      now
+    );
+    expect(quota.usedLast24h).toBe(2);
+    expect(quota.exhausted).toBe(true);
+    expect(quota.nextSlotFreeAt).not.toBe("");
+
+    const jitterSample = computeHumanizedDelayMs(10, true, () => 0.5);
+    expect(jitterSample).toBeGreaterThanOrEqual(8200);
+    expect(
+      evaluateSafetyPosture({
+        unfollowMethod: "dom_click",
+        intervalSeconds: 12,
+        dailyCap: 30,
+        humanJitter: true
+      }).level
+    ).toBe("low");
+
+    // Verify DOM-click mode uses domUnfollowUser (0 raw destroyFriendship calls) & respects dailyCap = 1!
+    await restoreFullDatasetFromAccounts("666001", [
+      {
+        source_user_id: "666001",
+        account_id: "301",
+        screen_name: "dom_target_1",
+        name: "DOM Target 1",
+        profile_url: "https://x.com/dom_target_1",
+        avatar_url: "",
+        bio: "",
+        followed_by: false,
+        whitelisted: false,
+        ai_category: "",
+        ai_reason: "",
+        ai_source: "",
+        is_blue_verified: false,
+        verified_type: "",
+        followers_count: 10,
+        following_count: 10,
+        statuses_count: 0,
+        account_created_at: "",
+        protected: false,
+        default_profile_image: false,
+        last_post_at: "",
+        inactive_days: null,
+        last_post_id: "",
+        last_post_url: "",
+        data_status: "empty_timeline",
+        fetched_at: new Date().toISOString(),
+        review_status: "remove",
+        unfollow_status: "",
+        unfollowed_at: "",
+        unfollow_http_status: "",
+        unfollow_error: "",
+        unfollow_attempt_count: 0,
+        unfollow_started_at: ""
+      },
+      {
+        source_user_id: "666001",
+        account_id: "302",
+        screen_name: "dom_target_2",
+        name: "DOM Target 2",
+        profile_url: "https://x.com/dom_target_2",
+        avatar_url: "",
+        bio: "",
+        followed_by: false,
+        whitelisted: false,
+        ai_category: "",
+        ai_reason: "",
+        ai_source: "",
+        is_blue_verified: false,
+        verified_type: "",
+        followers_count: 10,
+        following_count: 10,
+        statuses_count: 0,
+        account_created_at: "",
+        protected: false,
+        default_profile_image: false,
+        last_post_at: "",
+        inactive_days: null,
+        last_post_id: "",
+        last_post_url: "",
+        data_status: "empty_timeline",
+        fetched_at: new Date().toISOString(),
+        review_status: "remove",
+        unfollow_status: "",
+        unfollowed_at: "",
+        unfollow_http_status: "",
+        unfollow_error: "",
+        unfollow_attempt_count: 0,
+        unfollow_started_at: ""
+      }
+    ]);
+
+    let domClicks = 0;
+    let rawApiCalls = 0;
+    let scrollSteps = 0;
+
+    const safeDomRpc: PageRpcBridge = {
+      async getAuthState() {
+        return { authenticated: true, loggedUserId: "666001", screenName: "safe_owner" };
+      },
+      async passiveScrollStep() {
+        scrollSteps += 1;
+        return {
+          onFollowingPage: true,
+          reachedBottom: true,
+          scrollHeight: 2400
+        };
+      },
+      async domUnfollowUser() {
+        domClicks += 1;
+        return { ok: true, status: 200, bodyText: '{"dom_native_click":true}' };
+      },
+      async fetchFollowingPage() {
+        rawApiCalls += 1;
+        throw new Error("Should not call raw fetchFollowingPage in passive scroll mode!");
+      },
+      async destroyFriendship() {
+        rawApiCalls += 1;
+        throw new Error("Should not call raw destroyFriendship in dom_click mode!");
+      }
+    };
+
+    // With dailyCap=1, even if batchSize=5, only 1 user may be unfollowed!
+    const batchSummary = await runUnfollowBatch({
+      sourceUserId: "666001",
+      batchSize: 5,
+      dailyCap: 1,
+      intervalMs: 1000,
+      humanJitter: false,
+      coffeeBreak: false,
+      unfollowMethod: "dom_click",
+      mode: "manual",
+      rpc: safeDomRpc,
+      controller: new TaskController(),
+      jitterVerifyLease: false
+    });
+
+    expect(batchSummary.succeeded).toBe(1);
+    expect(domClicks).toBe(1);
+    expect(rawApiCalls).toBe(0);
+
+    // Next attempt within 24h must immediately trip the 24h hard safety cap!
+    await expect(
+      runUnfollowBatch({
+        sourceUserId: "666001",
+        batchSize: 5,
+        dailyCap: 1,
+        unfollowMethod: "dom_click",
+        mode: "manual",
+        rpc: safeDomRpc,
+        controller: new TaskController(),
+        jitterVerifyLease: false
+      })
+    ).rejects.toThrow(/24 小时防封安全熔断/);
+
+    // Verify zero-API passive scroll stops cleanly when bottom is reached (fast-forwarded via controller)
+    const fastCtrl = new TaskController();
+    setTimeout(() => fastCtrl.stop(), 50);
+    await runPassiveScrollExport({
+      rpc: safeDomRpc,
+      controller: fastCtrl
+    });
+    expect(scrollSteps).toBeGreaterThanOrEqual(1);
+    expect(rawApiCalls).toBe(0);
+  });
+});

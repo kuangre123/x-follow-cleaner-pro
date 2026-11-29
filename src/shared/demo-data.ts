@@ -1,0 +1,218 @@
+import type { MergedAccount } from "./types";
+import { computeInactiveDays, nowIso } from "./utils";
+
+function daysAgoIso(days: number): string {
+  return new Date(Date.now() - days * 86_400_000).toISOString();
+}
+
+export function buildDemoAccounts(sourceUserId = "88482026"): MergedAccount[] {
+  const raw: Array<Partial<MergedAccount> & { account_id: string; screen_name: string; name: string }> = [
+    {
+      account_id: "100001",
+      screen_name: "karpathy",
+      name: "Andrej Karpathy",
+      bio: "Building @EurekaLabsAI. Previously Director of AI @Tesla, founding team @OpenAI.",
+      followed_by: false,
+      is_blue_verified: true,
+      followers_count: 1240000,
+      following_count: 820,
+      statuses_count: 4820,
+      last_post_at: daysAgoIso(2),
+      data_status: "ok",
+      fetched_at: nowIso()
+    },
+    {
+      account_id: "100002",
+      screen_name: "lin_indie_dev",
+      name: "小林 · 独立开发",
+      bio: "Fullstack Indie Hacker | Building SaaS with Next.js, TypeScript & Rust. 互关交流！",
+      followed_by: true,
+      is_blue_verified: true,
+      followers_count: 8900,
+      following_count: 640,
+      statuses_count: 1520,
+      last_post_at: daysAgoIso(1),
+      data_status: "ok",
+      fetched_at: nowIso()
+    },
+    {
+      account_id: "100003",
+      screen_name: "crypto_gem_drop99",
+      name: "Web3 Airdrop & Giveaway 💎",
+      bio: "Daily $SOL & $ETH Giveaway! Follow + RT pinned post! DM for promo & shilling 🔥",
+      followed_by: false,
+      is_blue_verified: false,
+      followers_count: 420,
+      following_count: 4100,
+      statuses_count: 980,
+      last_post_at: daysAgoIso(15),
+      data_status: "ok",
+      fetched_at: nowIso()
+    },
+    {
+      account_id: "100004",
+      screen_name: "old_college_mate",
+      name: "Alex Zhang",
+      bio: "Frontend Engineer @ Somewhere. Coffee lover.",
+      followed_by: true,
+      is_blue_verified: false,
+      followers_count: 185,
+      following_count: 210,
+      statuses_count: 86,
+      last_post_at: daysAgoIso(420),
+      data_status: "ok",
+      fetched_at: nowIso()
+    },
+    {
+      account_id: "100005",
+      screen_name: "nft_mint_2022",
+      name: "Pixel Ape Yacht Club",
+      bio: "10,000 generative NFTs on Ethereum. Minting Q2 2022! Join Discord.",
+      followed_by: false,
+      is_blue_verified: false,
+      followers_count: 12300,
+      following_count: 12,
+      statuses_count: 340,
+      last_post_at: daysAgoIso(980),
+      data_status: "ok",
+      fetched_at: nowIso()
+    },
+    {
+      account_id: "100006",
+      screen_name: "ghost_lurker_007",
+      name: "User9928172",
+      bio: "",
+      followed_by: false,
+      is_blue_verified: false,
+      followers_count: 3,
+      following_count: 2890,
+      statuses_count: 0,
+      default_profile_image: true,
+      last_post_at: "",
+      data_status: "empty_timeline",
+      fetched_at: nowIso()
+    },
+    {
+      account_id: "100007",
+      screen_name: "banned_alpha_bot",
+      name: "Alpha Signals Bot",
+      bio: "Automated trading alerts.",
+      followed_by: false,
+      is_blue_verified: false,
+      followers_count: 0,
+      following_count: 0,
+      statuses_count: null,
+      last_post_at: "",
+      data_status: "suspended",
+      fetched_at: nowIso()
+    },
+    {
+      account_id: "100008",
+      screen_name: "ui_craft_studio",
+      name: "Momo Design ✦",
+      bio: "Product Designer · Figma & 3D Blender experiments · Sharing UI micro-interactions",
+      followed_by: true,
+      is_blue_verified: true,
+      followers_count: 34200,
+      following_count: 510,
+      statuses_count: 2190,
+      last_post_at: daysAgoIso(6),
+      data_status: "ok",
+      fetched_at: nowIso()
+    },
+    {
+      account_id: "100009",
+      screen_name: "abandoned_startup_io",
+      name: "NoteFlow AI (Acquired)",
+      bio: "AI meeting notes for distributed teams.",
+      followed_by: false,
+      is_blue_verified: false,
+      followers_count: 2900,
+      following_count: 180,
+      statuses_count: 145,
+      last_post_at: daysAgoIso(540),
+      data_status: "ok",
+      fetched_at: nowIso()
+    },
+    {
+      account_id: "100010",
+      screen_name: "macro_quant_research",
+      name: "Macro & Nasdaq Insights",
+      bio: "Global macro, Fed liquidity, US equities & quant strategies. Not financial advice.",
+      followed_by: false,
+      is_blue_verified: true,
+      followers_count: 67500,
+      following_count: 340,
+      statuses_count: 8400,
+      last_post_at: daysAgoIso(0),
+      data_status: "ok",
+      fetched_at: nowIso()
+    },
+    {
+      account_id: "100011",
+      screen_name: "vanished_account_404",
+      name: "Deleted User",
+      bio: "Former tech blogger",
+      followed_by: false,
+      is_blue_verified: false,
+      followers_count: 110,
+      following_count: 95,
+      statuses_count: 42,
+      last_post_at: "",
+      data_status: "not_found",
+      fetched_at: nowIso()
+    },
+    {
+      account_id: "100012",
+      screen_name: "dormant_rss_mirror",
+      name: "每日科技快讯搬运",
+      bio: "聚合海外科技媒体头条资讯，商务合作请私信",
+      followed_by: false,
+      is_blue_verified: false,
+      followers_count: 4600,
+      following_count: 80,
+      statuses_count: 3100,
+      last_post_at: daysAgoIso(245),
+      data_status: "ok",
+      fetched_at: nowIso()
+    }
+  ];
+
+  return raw.map((item) => ({
+    source_user_id: sourceUserId,
+    account_id: item.account_id,
+    screen_name: item.screen_name,
+    name: item.name,
+    profile_url: `https://x.com/${item.screen_name}`,
+    avatar_url: "",
+    bio: item.bio || "",
+    followed_by: Boolean(item.followed_by),
+    whitelisted: false,
+    ai_category: "",
+    ai_reason: "",
+    ai_source: "",
+    is_blue_verified: Boolean(item.is_blue_verified),
+    verified_type: "",
+    followers_count: item.followers_count ?? null,
+    following_count: item.following_count ?? null,
+    statuses_count: item.statuses_count ?? null,
+    account_created_at: "2021-05-12T08:00:00.000Z",
+    protected: Boolean(item.protected),
+    default_profile_image: Boolean(item.default_profile_image),
+    last_post_at: item.last_post_at || "",
+    inactive_days: computeInactiveDays(item.last_post_at || ""),
+    last_post_id: item.last_post_at ? "1850000000000000000" : "",
+    last_post_url: item.last_post_at
+      ? `https://x.com/${item.screen_name}/status/1850000000000000000`
+      : "",
+    data_status: item.data_status || "",
+    fetched_at: item.fetched_at || "",
+    review_status: "",
+    unfollow_status: "",
+    unfollowed_at: "",
+    unfollow_http_status: "",
+    unfollow_error: "",
+    unfollow_attempt_count: 0,
+    unfollow_started_at: ""
+  }));
+}

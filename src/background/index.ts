@@ -1,0 +1,100 @@
+import { parsePublicProfileHtml } from "../shared/x-parser";
+import { classifyBatchWithLlm } from "../shared/ai-classifier";
+import type { AiProviderSettings, MergedAccount } from "../shared/types";
+
+const AUTO_ALARM_NAME = "xfc-pro-auto-unfollow-alarm";
+
+async function openOrFocusDashboard(): Promise<void> {
+  const dashboardUrl = chrome.runtime.getURL("dashboard.html");
+  const tabs = await chrome.tabs.query({ url: `${dashboardUrl}*` });
+  if (tabs.length > 0 && tabs[0].id != null) {
+    await chrome.tabs.update(tabs[0].id, { active: true });
+    if (tabs[0].windowId != null) {
+      await chrome.windows.update(tabs[0].windowId, { focused: true });
+    }
+    return;
+  }
+  await chrome.tabs.create({ url: dashboardUrl });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.alarms.create(AUTO_ALARM_NAME, { periodInMinutes: 5 });
+});
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name !== AUTO_ALARM_NAME) return;
+  try {
+    const xTabs = await chrome.tabs.query({
+      url: ["https://x.com/*", "https://twitter.com/*"]
+    });
+    for (const tab of xTabs) {
+      if (tab.id != null) {
+        chrome.tabs
+          .sendMessage(tab.id, { type: "XFC_CHECK_AUTO_UNFOLLOW" })
+          .catch(() => {});
+        break;
+      }
+    }
+  } catch {
+    // Ignore background wake errors when no tabs open
+  }
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || typeof message.type !== "string") return false;
+
+  if (message.type === "XFC_OPEN_DASHBOARD") {
+    openOrFocusDashboard()
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message.type === "XFC_PROBE_PUBLIC_PROFILE") {
+    const screenName = String(message.screenName || "").trim();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25_000);
+
+    fetch(`https://x.com/${encodeURIComponent(screenName)}`, {
+      method: "GET",
+      credentials: "omit", // Cookie-free anonymous request!
+      cache: "no-store",
+      headers: {
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "accept-language": "en-US,en;q=0.9"
+      },
+      signal: controller.signal
+    })
+      .then(async (resp) => {
+        if (resp.status !== 200) {
+          sendResponse({ status: resp.status });
+          return;
+        }
+        const html = await resp.text();
+        const record = parsePublicProfileHtml(html, screenName);
+        sendResponse({ status: 200, record });
+      })
+      .catch((err) => {
+        sendResponse({
+          status: 0,
+          error: err?.message || String(err)
+        });
+      })
+      .finally(() => clearTimeout(timer));
+
+    return true;
+  }
+
+  if (message.type === "XFC_AI_CLASSIFY_BATCH") {
+    const settings = message.settings as AiProviderSettings;
+    const accounts = message.accounts as MergedAccount[];
+    classifyBatchWithLlm(accounts, settings)
+      .then((tags) => sendResponse({ ok: true, tags }))
+      .catch((err) =>
+        sendResponse({ ok: false, error: err?.message || String(err) })
+      );
+    return true;
+  }
+
+  return false;
+});

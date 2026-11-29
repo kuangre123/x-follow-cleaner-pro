@@ -1,0 +1,1018 @@
+import type {
+  DatasetSnapshot,
+  FollowingCaptureTemplate,
+  ProbeRecord,
+  ProgressUpdate,
+  UnfollowBatchCheckpoint,
+  UnfollowExecutionMethod
+} from "./types";
+import {
+  acquireTaskLease,
+  appendLog,
+  clearBatchCheckpoint,
+  heartbeatTaskLease,
+  loadBatchCheckpoint,
+  loadDataset,
+  loadSchedulerSettings,
+  loadUnfollowQueue,
+  loadWhitelistSet,
+  rebuildUnfollowQueue,
+  releaseTaskLease,
+  saveBatchCheckpoint,
+  saveProbeResults,
+  saveSchedulerSettings,
+  saveUnfollowHistory,
+  upsertBaseAccounts
+} from "./storage";
+import { isNumericId, nowIso, sleep } from "./utils";
+import { extractBottomCursor, extractUsersFromFollowingPayload } from "./x-parser";
+import {
+  computeCoffeeBreakMs,
+  computeHumanizedDelayMs,
+  computeRolling24hQuota,
+  nextCoffeeBreakThreshold
+} from "./anti-ban";
+
+export interface PageRpcBridge {
+  getAuthState(): Promise<{
+    authenticated: boolean;
+    loggedUserId: string;
+    screenName: string;
+    pathname?: string;
+  }>;
+  passiveScrollStep?(args: { screenName?: string }): Promise<{
+    onFollowingPage: boolean;
+    reachedBottom: boolean;
+    rateLimitedOrChallenge?: boolean;
+    scrollHeight: number;
+  }>;
+  domUnfollowUser?(args: {
+    targetUserId: string;
+    targetScreenName: string;
+    expectedSourceUserId: string;
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    bodyText: string;
+  }>;
+  fetchFollowingPage(args: {
+    endpoint: string;
+    variables: Record<string, unknown>;
+    features?: string;
+    field_toggles?: string;
+    headers: Record<string, string>;
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    data: unknown;
+    errorText: string;
+  }>;
+  destroyFriendship(args: {
+    targetUserId: string;
+    expectedSourceUserId: string;
+    timeoutMs?: number;
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    bodyText: string;
+  }>;
+}
+
+export type ProfileProbeFetcher = (screenName: string) => Promise<{
+  status: number;
+  record?: ProbeRecord;
+  error?: string;
+}>;
+
+function parseDestroyErrorSummary(bodyText: string): string {
+  const compact = String(bodyText || "").replace(/\s+/g, " ").trim();
+  if (!compact) return "";
+  try {
+    const parsed = JSON.parse(compact);
+    const first = Array.isArray(parsed?.errors) ? parsed.errors[0] : parsed?.error || parsed;
+    const code = first?.code ?? parsed?.code;
+    const msg = first?.message || first?.detail || parsed?.message || "";
+    if (msg) return `${code != null ? `Code ${code}: ` : ""}${String(msg).trim()}`.slice(0, 200);
+  } catch {
+    // Keep raw text snippet
+  }
+  return compact.slice(0, 200);
+}
+
+export function isDeferredHttpStatus(status: number): boolean {
+  return [401, 403, 429].includes(status) || (status >= 500 && status <= 599);
+}
+
+export function isUnavailableAccountError(status: number, detail: string): boolean {
+  if (status === 410) return true;
+  if (![400, 404, 409, 422].includes(status)) return false;
+  return /user not found|account (?:does not|doesn't) exist|page does not exist|no user matches|not following|not friends|suspend|deactivat|账号不存在|用户不存在|已注销|已冻结|未关注/i.test(
+    detail
+  );
+}
+
+export class TaskController {
+  stopRequested = false;
+  stop(): void {
+    this.stopRequested = true;
+  }
+  async waitInterruptible(ms: number): Promise<boolean> {
+    const deadline = Date.now() + Math.max(0, ms);
+    while (!this.stopRequested) {
+      const rem = deadline - Date.now();
+      if (rem <= 0) return true;
+      await sleep(Math.min(200, rem));
+    }
+    return false;
+  }
+}
+
+/**
+ * Anti-Ban #1: Zero-Synthetic-Request Humanized Passive Scroll Export.
+ * Scrolls the native /following page slowly like a human reader while MAIN world
+ * passively records X's own GraphQL responses.
+ */
+export async function runPassiveScrollExport(options: {
+  rpc: PageRpcBridge;
+  controller: TaskController;
+  onProgress?: (u: ProgressUpdate) => void;
+}): Promise<DatasetSnapshot> {
+  const { rpc, controller, onProgress } = options;
+  if (!rpc.passiveScrollStep) {
+    throw new Error("当前环境不支持页面平滑滚动辅助。");
+  }
+
+  const auth = await rpc.getAuthState();
+  if (!auth.authenticated || !auth.loggedUserId) {
+    throw new Error("请先在当前浏览器登录 X。");
+  }
+
+  onProgress?.({
+    phase: "start",
+    message: "🛡 零请求防封滚动已启动：完全由 X 原生页面加载数据，零脚本伪造请求…"
+  });
+
+  let idleRounds = 0;
+  let lastCount = (await loadDataset(auth.loggedUserId)).accounts.length;
+
+  while (!controller.stopRequested) {
+    const step = await rpc.passiveScrollStep({ screenName: auth.screenName });
+
+    if (step.rateLimitedOrChallenge) {
+      throw new Error("检测到 X 页面限流提示或验证框，已立即停止滚动保护账号。");
+    }
+
+    if (!step.onFollowingPage) {
+      onProgress?.({
+        phase: "request",
+        message: "正在切入你的「正在关注」列表页，请保持页面在前台…"
+      });
+      await controller.waitInterruptible(2600);
+      continue;
+    }
+
+    // Wait human reading pause (2.3s - 4.8s) so X's native GraphQL response arrives naturally
+    const pauseMs = 2300 + Math.floor(Math.random() * 2500);
+    await controller.waitInterruptible(pauseMs);
+
+    const ds = await loadDataset(auth.loggedUserId);
+    const currentCount = ds.accounts.length;
+    const mutuals = ds.accounts.filter((a) => a.followed_by).length;
+
+    if (currentCount > lastCount) {
+      idleRounds = 0;
+      lastCount = currentCount;
+    } else if (step.reachedBottom) {
+      idleRounds += 1;
+    }
+
+    onProgress?.({
+      phase: "progress",
+      message: `🛡 拟人平滑浏览中：已静默收集 ${currentCount} 人（互关 ${mutuals} 人，0 额外请求）`,
+      current: currentCount
+    });
+
+    if (idleRounds >= 3) {
+      await upsertBaseAccounts(auth.loggedUserId, [], {
+        completed_following: true
+      });
+      const finalDs = await loadDataset(auth.loggedUserId);
+      await appendLog(
+        "info",
+        "PassiveExport",
+        `零请求拟人滚动采集到底部完成，共收集 ${finalDs.accounts.length} 人。`,
+        auth.loggedUserId
+      );
+      onProgress?.({
+        phase: "complete",
+        message: `✓ 零请求采集完成！共导出 ${finalDs.accounts.length} 人（互关 ${mutuals} 人）`,
+        current: finalDs.accounts.length,
+        total: finalDs.accounts.length
+      });
+      return finalDs;
+    }
+  }
+
+  const stoppedDs = await loadDataset(auth.loggedUserId);
+  onProgress?.({
+    phase: "stopped",
+    message: `已停止滚动辅助，当前已静默收集 ${stoppedDs.accounts.length} 人`,
+    current: stoppedDs.accounts.length
+  });
+  return stoppedDs;
+}
+
+export async function runFollowingExport(options: {
+  template: FollowingCaptureTemplate;
+  rpc: PageRpcBridge;
+  controller: TaskController;
+  onProgress?: (u: ProgressUpdate) => void;
+  jitterVerifyLease?: boolean;
+}): Promise<DatasetSnapshot> {
+  const { template, rpc, controller, onProgress } = options;
+  const sourceUserId = template.source_user_id;
+  if (!isNumericId(sourceUserId)) {
+    throw new Error("Following 请求模板缺少有效的 userId。");
+  }
+
+  const lease = await acquireTaskLease(
+    sourceUserId,
+    "following",
+    90_000,
+    options.jitterVerifyLease ?? true
+  );
+
+  try {
+    let dataset = await loadDataset(sourceUserId);
+    let cursor = dataset.completed_following ? "" : dataset.following_cursor || "";
+    let page = dataset.completed_following ? 0 : dataset.following_page || 0;
+    let completed = false;
+
+    onProgress?.({
+      phase: "start",
+      message: `准备导出关注列表（当前已保存 ${dataset.accounts.length} 人，从第 ${page + 1} 页开始）`,
+      current: dataset.accounts.length
+    });
+    await appendLog(
+      "info",
+      "Following",
+      `开始分页导出关注列表（模板来源：${template.capture_method === "auto_hook" ? "自动捕获" : "手动 cURL"}）`,
+      sourceUserId
+    );
+
+    while (!controller.stopRequested && !completed) {
+      if (!(await heartbeatTaskLease(lease))) {
+        throw new Error("关注导出任务锁已失效，已安全停止。");
+      }
+
+      const variables: Record<string, unknown> = {
+        ...template.variables,
+        userId: sourceUserId,
+        count: 100,
+        includePromotedContent: false
+      };
+      if (cursor) variables.cursor = cursor;
+      else delete variables.cursor;
+
+      onProgress?.({
+        phase: "request",
+        message: `正在请求第 ${page + 1} 页关注数据…（累计 ${dataset.accounts.length} 人）`,
+        current: dataset.accounts.length
+      });
+
+      const resp = await rpc.fetchFollowingPage({
+        endpoint: template.endpoint,
+        variables,
+        features: template.features,
+        field_toggles: template.field_toggles,
+        headers: template.headers
+      });
+
+      if (resp.status === 429) {
+        await appendLog("warn", "Following", "触发 429 频率限制，已自动保存游标断点。", sourceUserId);
+        throw new Error("X 接口返回 429 限流，已保存当前进度，请休息几分钟后点击继续（或改用零请求滚动模式）。");
+      }
+      if (!resp.ok) {
+        throw new Error(`Following 请求失败 (HTTP ${resp.status})：${resp.errorText || "请改用零请求滚动模式"}`);
+      }
+
+      const incoming = extractUsersFromFollowingPayload(resp.data);
+      const prevCursor = cursor;
+      cursor = extractBottomCursor(resp.data);
+      page += 1;
+      completed = !cursor || cursor === prevCursor || incoming.length === 0;
+
+      const savedBase = await upsertBaseAccounts(sourceUserId, incoming, {
+        completed_following: completed,
+        following_cursor: completed ? "" : cursor,
+        following_page: page,
+        captured_template: template
+      });
+
+      const mutualCount = savedBase.accounts.filter((a) => a.followed_by).length;
+      onProgress?.({
+        phase: completed ? "complete" : "progress",
+        message: completed
+          ? `导出完成！共 ${savedBase.accounts.length} 人（其中互关 ${mutualCount} 人）`
+          : `第 ${page} 页完成：新增/更新 ${incoming.length} 人，累计 ${savedBase.accounts.length} 人`,
+        current: savedBase.accounts.length,
+        total: completed ? savedBase.accounts.length : undefined
+      });
+
+      dataset = await loadDataset(sourceUserId);
+
+      if (!completed && !controller.stopRequested) {
+        // Longer randomized human-like pagination pause (1.8s - 3.6s)
+        await controller.waitInterruptible(1800 + Math.floor(Math.random() * 1800));
+      }
+    }
+
+    if (controller.stopRequested && !completed) {
+      onProgress?.({
+        phase: "stopped",
+        message: `已暂停导出，当前保存 ${dataset.accounts.length} 人，随时可断点续传`,
+        current: dataset.accounts.length
+      });
+      await appendLog("warn", "Following", `用户手动暂停，已保存 ${dataset.accounts.length} 人。`, sourceUserId);
+    } else {
+      await appendLog("info", "Following", `关注列表全部导出完成，共 ${dataset.accounts.length} 人。`, sourceUserId);
+    }
+
+    return dataset;
+  } finally {
+    await releaseTaskLease(lease);
+  }
+}
+
+export async function runProfileProbe(options: {
+  sourceUserId?: string;
+  limit?: number;
+  intervalMs?: number;
+  concurrency?: number;
+  retryErrors?: boolean;
+  fetcher: ProfileProbeFetcher;
+  controller: TaskController;
+  onProgress?: (u: ProgressUpdate) => void;
+  jitterVerifyLease?: boolean;
+}): Promise<DatasetSnapshot> {
+  const { controller, onProgress } = options;
+  const dataset = await loadDataset(options.sourceUserId);
+  const sourceUserId = dataset.source_user_id;
+  if (!isNumericId(sourceUserId) || dataset.accounts.length === 0) {
+    throw new Error("当前尚无关注列表数据，请先在 X 页面导出关注列表。");
+  }
+
+  const lease = await acquireTaskLease(
+    sourceUserId,
+    "profile-probe",
+    90_000,
+    options.jitterVerifyLease ?? true
+  );
+
+  const intervalMs = Math.max(500, Number(options.intervalMs || 1000));
+  const concurrency = Math.min(8, Math.max(1, Number(options.concurrency || 6)));
+  const limit = Math.max(0, Number(options.limit || 0));
+  const retryErrors = Boolean(options.retryErrors);
+
+  const transientStatuses = new Set(["rate_limited", "request_error", "parse_error"]);
+  let targets = dataset.accounts.filter((acc) => {
+    if (acc.statuses_count === 0 && acc.data_status === "empty_timeline") return false;
+    if (retryErrors) {
+      return acc.data_status !== "ok" && acc.data_status !== "empty_timeline";
+    }
+    return (
+      !acc.fetched_at ||
+      transientStatuses.has(acc.data_status) ||
+      String(acc.data_status || "").startsWith("http_")
+    );
+  });
+  if (limit > 0) targets = targets.slice(0, limit);
+
+  const overallTotal = dataset.accounts.length;
+  let alreadyProbed = dataset.accounts.filter((a) => Boolean(a.fetched_at)).length;
+  let batchCompleted = 0;
+  let nextIdx = 0;
+  let fatalError: Error | null = null;
+  let buffer: Array<{ account_id: string } & Partial<ProbeRecord>> = [];
+
+  const buildTaskState = (
+    status: "running" | "paused" | "complete" | "error",
+    currentHandle?: string,
+    errText?: string
+  ) => ({
+    status,
+    completed: alreadyProbed,
+    total: overallTotal,
+    batch_completed: batchCompleted,
+    batch_total: targets.length,
+    concurrency,
+    interval_ms: intervalMs,
+    current_screen_name: currentHandle,
+    error: errText,
+    started_at: nowIso(),
+    updated_at: nowIso()
+  });
+
+  const flushBuffer = async (
+    status: "running" | "paused" | "complete" | "error" = "running",
+    errText?: string
+  ) => {
+    const chunk = buffer;
+    buffer = [];
+    await saveProbeResults(
+      sourceUserId,
+      chunk,
+      buildTaskState(status, undefined, errText)
+    );
+    await heartbeatTaskLease(lease);
+  };
+
+  try {
+    await saveProbeResults(sourceUserId, [], buildTaskState(targets.length ? "running" : "complete"));
+    onProgress?.({
+      phase: targets.length ? "start" : "complete",
+      message: targets.length
+        ? `开始匿名探测：待检 ${targets.length} 人（并发 ${concurrency}，免 Cookie 隔离零账号风险）`
+        : `全部 ${alreadyProbed}/${overallTotal} 人均已探测完成`,
+      current: alreadyProbed,
+      total: overallTotal
+    });
+
+    const worker = async (slot: number) => {
+      if (slot > 0) {
+        await controller.waitInterruptible(slot * Math.min(240, Math.max(80, intervalMs / concurrency)));
+      }
+      while (!controller.stopRequested && !fatalError) {
+        const idx = nextIdx++;
+        if (idx >= targets.length) return;
+        const target = targets[idx];
+        const hadFetchedBefore = Boolean(target.fetched_at);
+
+        const res = await options.fetcher(target.screen_name);
+        if (res.status === 429) {
+          buffer.push({
+            account_id: target.account_id,
+            data_status: "rate_limited",
+            fetched_at: nowIso()
+          });
+          fatalError = new Error("匿名主页探测遇到 HTTP 429（仅匿名 IP 限流，不影响你的 X 账号），已保存进度并暂停。");
+          return;
+        }
+
+        const record: ProbeRecord =
+          res.record || {
+            last_post_at: "",
+            inactive_days: null,
+            last_post_id: "",
+            last_post_url: "",
+            data_status: res.status ? (`http_${res.status}` as const) : "request_error",
+            fetched_at: nowIso()
+          };
+
+        if (!hadFetchedBefore) alreadyProbed += 1;
+        batchCompleted += 1;
+        buffer.push({ account_id: target.account_id, ...record });
+
+        if (buffer.length >= 5) {
+          await flushBuffer("running");
+        }
+
+        onProgress?.({
+          phase: "progress",
+          message: `已探测 ${alreadyProbed}/${overallTotal}（本轮 ${batchCompleted}/${targets.length}）：@${target.screen_name} → ${record.data_status}`,
+          current: alreadyProbed,
+          total: overallTotal,
+          batch_current: batchCompleted,
+          batch_total: targets.length
+        });
+
+        if (!controller.stopRequested && !fatalError && nextIdx < targets.length) {
+          const jitter = Math.floor(Math.random() * Math.min(intervalMs * 0.45, 1500));
+          await controller.waitInterruptible(intervalMs + jitter);
+        }
+      }
+    };
+
+    const workerCount = Math.min(concurrency, Math.max(1, targets.length));
+    if (targets.length > 0) {
+      await Promise.all(Array.from({ length: workerCount }, (_, i) => worker(i)));
+    }
+
+    if (fatalError) {
+      await flushBuffer("error", (fatalError as Error).message);
+      await appendLog("warn", "Probe", (fatalError as Error).message, sourceUserId);
+      throw fatalError;
+    }
+
+    const finalDone = alreadyProbed >= overallTotal;
+    const finalStatus = controller.stopRequested ? "paused" : finalDone ? "complete" : "paused";
+    await flushBuffer(finalStatus);
+
+    onProgress?.({
+      phase: finalDone && !controller.stopRequested ? "complete" : "stopped",
+      message: controller.stopRequested
+        ? `已暂停探测（整体进度 ${alreadyProbed}/${overallTotal}）`
+        : `本轮探测完成（整体进度 ${alreadyProbed}/${overallTotal}）`,
+      current: alreadyProbed,
+      total: overallTotal
+    });
+    await appendLog(
+      "info",
+      "Probe",
+      `推文探测本轮完成 ${batchCompleted} 人，整体进度 ${alreadyProbed}/${overallTotal}。`,
+      sourceUserId
+    );
+
+    return loadDataset(sourceUserId);
+  } finally {
+    await releaseTaskLease(lease);
+  }
+}
+
+export async function runUnfollowBatch(options: {
+  sourceUserId?: string;
+  batchSize?: number;
+  intervalMs?: number;
+  deferMs?: number;
+  mode?: "manual" | "auto";
+  unfollowMethod?: UnfollowExecutionMethod;
+  dailyCap?: number;
+  humanJitter?: boolean;
+  coffeeBreak?: boolean;
+  resumeBatchId?: string;
+  rpc: PageRpcBridge;
+  controller: TaskController;
+  onProgress?: (u: ProgressUpdate) => void;
+  jitterVerifyLease?: boolean;
+}): Promise<{
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  total: number;
+}> {
+  const { controller, onProgress } = options;
+  const dataset = await loadDataset(options.sourceUserId);
+  const sourceUserId = dataset.source_user_id;
+  if (!isNumericId(sourceUserId)) {
+    throw new Error("没有活动账号，请先导出关注列表。");
+  }
+
+  const auth = await options.rpc.getAuthState();
+  if (!auth.authenticated || !auth.loggedUserId) {
+    throw new Error("未检测到 X 登录态，请先在当前浏览器登录 X。");
+  }
+  if (auth.loggedUserId !== sourceUserId) {
+    throw new Error(
+      `防串号拦截：当前登录 X 账号 (${auth.loggedUserId}) 与待清理数据集 (${sourceUserId}) 不一致！`
+    );
+  }
+
+  const savedSettings = await loadSchedulerSettings(sourceUserId);
+  const mode = options.mode === "auto" ? "auto" : "manual";
+  const unfollowMethod: UnfollowExecutionMethod =
+    options.unfollowMethod ?? savedSettings.unfollow_method ?? "dom_click";
+  const dailyCap = Math.max(1, Number(options.dailyCap ?? savedSettings.daily_cap ?? 30));
+  const humanJitter = options.humanJitter ?? savedSettings.human_jitter ?? true;
+  const coffeeBreak = options.coffeeBreak ?? savedSettings.coffee_break ?? true;
+  const baseIntervalMs = Math.max(1000, Number(options.intervalMs || savedSettings.interval_seconds * 1000 || 12_000));
+  const baseIntervalSeconds = baseIntervalMs / 1000;
+
+  // Anti-Ban #4: Pre-flight Rolling 24h Daily Safety Cap Check!
+  const initialQuota = computeRolling24hQuota(dataset.accounts, dailyCap);
+  if (initialQuota.exhausted) {
+    const capMsg = `🛡 已触发 24 小时防封安全熔断（过去 24h 已取关 ${initialQuota.usedLast24h}/${initialQuota.dailyCap} 人）`;
+    if (mode === "auto") {
+      const resumeIso =
+        initialQuota.nextSlotFreeAt ||
+        new Date(Date.now() + 4 * 3600_000).toISOString();
+      await saveSchedulerSettings(
+        {
+          auto_status: "scheduled",
+          next_run_at: resumeIso,
+          pause_reason: `${capMsg}，顺延至额度恢复后继续`
+        },
+        sourceUserId
+      );
+      await appendLog(
+        "warn",
+        "SafetyCap",
+        `${capMsg}，自动计划已顺延至 ${new Date(resumeIso).toLocaleString()}。`,
+        sourceUserId
+      );
+      const capErr: any = new Error(`${capMsg}，自动计划已安全顺延。`);
+      capErr.deferred = true;
+      throw capErr;
+    }
+    throw new Error(`${capMsg}。为保护你的 X 账号安全，请等待满 24 小时额度释放后再继续！`);
+  }
+
+  const lease = await acquireTaskLease(
+    sourceUserId,
+    "unfollow",
+    120_000,
+    options.jitterVerifyLease ?? true
+  );
+
+  const maxAttempts = 3;
+  let checkpoint: UnfollowBatchCheckpoint | null = null;
+
+  try {
+    const whitelist = await loadWhitelistSet(sourceUserId);
+    const queue = await loadUnfollowQueue(sourceUserId);
+
+    if (options.resumeBatchId) {
+      const saved = await loadBatchCheckpoint(sourceUserId);
+      if (!saved || saved.batch_id !== options.resumeBatchId) {
+        throw new Error("未找到可恢复的原批次检查点。");
+      }
+      checkpoint = await saveBatchCheckpoint({
+        ...saved,
+        status: "running",
+        interrupt_reason: "",
+        defer_reason: "",
+        resume_after: ""
+      });
+    } else {
+      // Cap batchSize to remaining 24h quota so we never overshoot mid-batch!
+      const requestedBatchSize = Math.min(
+        50,
+        Math.max(1, Number(options.batchSize || savedSettings.batch_size || 8))
+      );
+      const effectiveBatchSize = Math.min(requestedBatchSize, initialQuota.remaining);
+
+      const runnable = queue
+        .filter(
+          (item) =>
+            !whitelist.has(item.account_id) &&
+            !["success", "needs_review", "skipped_unknown", "skipped_unavailable"].includes(
+              item.status
+            )
+        )
+        .slice(0, effectiveBatchSize);
+
+      if (runnable.length === 0) {
+        throw new Error("当前待取消队列中没有可执行的账号（请先在管理工作台标记「待取消」）。");
+      }
+
+      checkpoint = await saveBatchCheckpoint({
+        schema_version: 2,
+        batch_id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        source_user_id: sourceUserId,
+        mode,
+        status: "running",
+        started_at: nowIso(),
+        updated_at: nowIso(),
+        interval_ms: baseIntervalMs,
+        targets: runnable.map((r) => ({
+          account_id: r.account_id,
+          screen_name: r.screen_name,
+          name: r.name
+        })),
+        results: {},
+        attempts: {},
+        current_account_id: ""
+      });
+    }
+
+    const targets = checkpoint.targets;
+    let succeeded = Object.values(checkpoint.results).filter((v) => v === "success").length;
+    let failed = Object.values(checkpoint.results).filter((v) => v === "failed").length;
+    let skipped = Object.values(checkpoint.results).filter((v) =>
+      v.startsWith("skipped_")
+    ).length;
+
+    let itemsSinceCoffeeBreak = 0;
+    let nextBreakThreshold = nextCoffeeBreakThreshold();
+
+    const methodLabel =
+      unfollowMethod === "dom_click" ? "🔒 原生 DOM 拟人点击" : "⚡ REST 接口";
+
+    onProgress?.({
+      phase: options.resumeBatchId ? "resume" : "start",
+      message: options.resumeBatchId
+        ? `恢复未完成批次（${methodLabel}）…`
+        : `启动取关批次（${methodLabel}）：共 ${targets.length} 人 · 24h 剩余额度 ${initialQuota.remaining}/${initialQuota.dailyCap}`,
+      current: Object.keys(checkpoint.results).length,
+      total: targets.length
+    });
+
+    for (let i = 0; i < targets.length; i += 1) {
+      if (controller.stopRequested) break;
+      const target = targets[i];
+      const id = String(target.account_id);
+      if (checkpoint.results[id]) continue;
+
+      if (!(await heartbeatTaskLease(lease))) {
+        throw new Error("取关任务租约已失效，批次安全中止。");
+      }
+
+      // Per-item rolling 24h quota check + whitelist hard-guard
+      const liveDs = await loadDataset(sourceUserId);
+      const liveQuota = computeRolling24hQuota(liveDs.accounts, dailyCap);
+      if (liveQuota.exhausted) {
+        await appendLog(
+          "warn",
+          "SafetyCap",
+          `已达 24h 安全熔断上限 (${liveQuota.usedLast24h}/${liveQuota.dailyCap})，本批提前安全收尾。`,
+          sourceUserId
+        );
+        break;
+      }
+
+      const freshWhitelist = await loadWhitelistSet(sourceUserId);
+      if (freshWhitelist.has(id)) {
+        checkpoint.results[id] = "skipped_whitelisted";
+        checkpoint.current_account_id = "";
+        checkpoint = await saveBatchCheckpoint(checkpoint);
+        skipped += 1;
+        await appendLog(
+          "info",
+          "Unfollow",
+          `@${target.screen_name} 位于永久白名单中，已自动保护跳过。`,
+          sourceUserId
+        );
+        continue;
+      }
+
+      let finishedTarget = false;
+      while (!finishedTarget && !controller.stopRequested) {
+        const prevAttempts = Number(checkpoint.attempts[id] || 0);
+        if (prevAttempts >= maxAttempts) {
+          await saveUnfollowHistory(sourceUserId, [
+            {
+              account_id: id,
+              unfollow_status: "skipped_unknown",
+              unfollow_error: "连续重试后结果仍无法确认，已安全跳过"
+            }
+          ]);
+          checkpoint.results[id] = "skipped_unknown";
+          checkpoint.current_account_id = "";
+          checkpoint = await saveBatchCheckpoint(checkpoint);
+          skipped += 1;
+          finishedTarget = true;
+          break;
+        }
+
+        checkpoint.attempts[id] = prevAttempts + 1;
+        checkpoint.current_account_id = id;
+        checkpoint = await saveBatchCheckpoint(checkpoint);
+
+        await saveUnfollowHistory(sourceUserId, [
+          {
+            account_id: id,
+            unfollow_status: "executing",
+            unfollow_started_at: nowIso(),
+            unfollow_attempt_count: prevAttempts + 1,
+            unfollow_error: ""
+          }
+        ]);
+
+        onProgress?.({
+          phase: "request",
+          message: `${unfollowMethod === "dom_click" ? "🖱 拟人点击" : "请求"} (${i + 1}/${targets.length})：@${target.screen_name}${prevAttempts > 0 ? ` [重试 ${prevAttempts}/2]` : ""}`,
+          current: Object.keys(checkpoint.results).length,
+          total: targets.length
+        });
+
+        let destroyRes: { ok: boolean; status: number; bodyText: string } | null = null;
+        let transportError = "";
+
+        try {
+          if (unfollowMethod === "dom_click" && options.rpc.domUnfollowUser) {
+            destroyRes = await options.rpc.domUnfollowUser({
+              targetUserId: id,
+              targetScreenName: target.screen_name,
+              expectedSourceUserId: sourceUserId
+            });
+          } else {
+            destroyRes = await options.rpc.destroyFriendship({
+              targetUserId: id,
+              expectedSourceUserId: sourceUserId,
+              timeoutMs: 25_000
+            });
+          }
+        } catch (err: any) {
+          transportError = err?.message || String(err);
+          if (transportError.includes("防串号") || transportError.includes("账号不一致")) {
+            throw err;
+          }
+        }
+
+        if (!destroyRes) {
+          if (checkpoint.attempts[id] >= maxAttempts || controller.stopRequested) {
+            await saveUnfollowHistory(sourceUserId, [
+              {
+                account_id: id,
+                unfollow_status: "skipped_unknown",
+                unfollow_error: transportError || "网络中断或超时，结果未知"
+              }
+            ]);
+            checkpoint.results[id] = "skipped_unknown";
+            checkpoint.current_account_id = "";
+            checkpoint = await saveBatchCheckpoint(checkpoint);
+            skipped += 1;
+            finishedTarget = true;
+            break;
+          }
+          await controller.waitInterruptible(baseIntervalMs);
+          continue;
+        }
+
+        const errSummary = destroyRes.ok ? "" : parseDestroyErrorSummary(destroyRes.bodyText);
+        const formattedErr = destroyRes.ok
+          ? ""
+          : `HTTP ${destroyRes.status}${errSummary ? ` · ${errSummary}` : ""}`;
+
+        // Auto-mode rate-limit / challenge deferral
+        if (!destroyRes.ok && mode === "auto" && isDeferredHttpStatus(destroyRes.status)) {
+          const deferMs = Math.max(60_000, Number(options.deferMs || 8 * 3600_000));
+          const resumeAfter = new Date(Date.now() + deferMs).toISOString();
+          checkpoint.status = "deferred";
+          checkpoint.deferred_at = nowIso();
+          checkpoint.resume_after = resumeAfter;
+          checkpoint.defer_reason = formattedErr;
+          checkpoint.deferred_http_status = destroyRes.status;
+          checkpoint.attempts[id] = 0;
+          await saveBatchCheckpoint(checkpoint);
+          await saveUnfollowHistory(sourceUserId, [
+            {
+              account_id: id,
+              unfollow_status: "failed",
+              unfollow_http_status: destroyRes.status,
+              unfollow_error: `${formattedErr}（自动计划已延后）`
+            }
+          ]);
+          await saveSchedulerSettings(
+            {
+              auto_status: "scheduled",
+              next_run_at: resumeAfter,
+              pause_reason: `${formattedErr}，已延后重试`
+            },
+            sourceUserId
+          );
+          await appendLog(
+            "warn",
+            "AutoUnfollow",
+            `遇到 ${formattedErr}，自动批次已延后至 ${new Date(resumeAfter).toLocaleString()}。`,
+            sourceUserId
+          );
+          const deferErr: any = new Error(`${formattedErr}，当前自动批次已安全延后。`);
+          deferErr.deferred = true;
+          throw deferErr;
+        }
+
+        if (!destroyRes.ok && isUnavailableAccountError(destroyRes.status, errSummary)) {
+          await saveUnfollowHistory(sourceUserId, [
+            {
+              account_id: id,
+              unfollow_status: "skipped_unavailable",
+              unfollow_http_status: destroyRes.status,
+              unfollow_error: `${formattedErr}（账号不可用或已非关注状态）`
+            }
+          ]);
+          checkpoint.results[id] = "skipped_unavailable";
+          checkpoint.current_account_id = "";
+          checkpoint = await saveBatchCheckpoint(checkpoint);
+          skipped += 1;
+          finishedTarget = true;
+          break;
+        }
+
+        const finalStatus = destroyRes.ok ? "success" : "failed";
+        await saveUnfollowHistory(sourceUserId, [
+          {
+            account_id: id,
+            unfollow_status: finalStatus,
+            unfollowed_at: destroyRes.ok ? nowIso() : "",
+            unfollow_http_status: destroyRes.status,
+            unfollow_error: formattedErr
+          }
+        ]);
+        await rebuildUnfollowQueue(sourceUserId);
+
+        checkpoint.results[id] = finalStatus;
+        checkpoint.current_account_id = "";
+        checkpoint = await saveBatchCheckpoint(checkpoint);
+
+        if (destroyRes.ok) {
+          succeeded += 1;
+          itemsSinceCoffeeBreak += 1;
+        } else {
+          failed += 1;
+        }
+        finishedTarget = true;
+
+        const doneCount = Object.keys(checkpoint.results).length;
+        onProgress?.({
+          phase: doneCount >= targets.length ? "complete" : "progress",
+          message: `进度 ${doneCount}/${targets.length}：@${target.screen_name} ${destroyRes.ok ? "已安全取关 ✓" : `未完成 (${formattedErr})`}`,
+          current: doneCount,
+          total: targets.length,
+          skipped
+        });
+
+        await appendLog(
+          destroyRes.ok ? "info" : "warn",
+          "Unfollow",
+          `[${unfollowMethod === "dom_click" ? "DOM点击" : "API"}] @${target.screen_name} ${destroyRes.ok ? "取消关注成功" : formattedErr}`,
+          sourceUserId
+        );
+
+        if (!destroyRes.ok && mode === "manual" && isDeferredHttpStatus(destroyRes.status)) {
+          throw new Error(`遇到 ${formattedErr}，为保护账号安全已立即停止本轮批次。`);
+        }
+      }
+
+      // Anti-Ban #3: Humanized Jitter + Periodic Coffee Break between items!
+      if (!controller.stopRequested && i + 1 < targets.length) {
+        if (coffeeBreak && itemsSinceCoffeeBreak >= nextBreakThreshold) {
+          const restMs = computeCoffeeBreakMs();
+          itemsSinceCoffeeBreak = 0;
+          nextBreakThreshold = nextCoffeeBreakThreshold();
+          onProgress?.({
+            phase: "progress",
+            message: `☕ 拟人防封阅读停顿中（随机休息 ${Math.round(restMs / 1000)} 秒消除机器特征）…`,
+            current: Object.keys(checkpoint.results).length,
+            total: targets.length
+          });
+          await heartbeatTaskLease(lease);
+          await controller.waitInterruptible(restMs);
+        } else {
+          const waitDelay = computeHumanizedDelayMs(baseIntervalSeconds, humanJitter);
+          if (humanJitter && waitDelay >= 4000) {
+            onProgress?.({
+              phase: "progress",
+              message: `⏳ 拟人随机间隔等待 ${(waitDelay / 1000).toFixed(1)} 秒后处理下一位…`,
+              current: Object.keys(checkpoint.results).length,
+              total: targets.length
+            });
+          }
+          await controller.waitInterruptible(waitDelay);
+        }
+      }
+    }
+
+    const summaryMsg = `本批结束：成功 ${succeeded} 人，失败 ${failed} 人，跳过 ${skipped} 人。`;
+    if (!controller.stopRequested) {
+      await clearBatchCheckpoint(sourceUserId, checkpoint.batch_id);
+      if (mode === "auto") {
+        const remainingQueue = (await loadUnfollowQueue(sourceUserId)).filter(
+          (q) => !["skipped_unknown", "skipped_unavailable"].includes(q.status)
+        );
+        const settings = await loadSchedulerSettings(sourceUserId);
+        if (remainingQueue.length === 0) {
+          await saveSchedulerSettings(
+            {
+              auto_status: "completed",
+              last_run_at: nowIso(),
+              next_run_at: "",
+              pause_reason: ""
+            },
+            sourceUserId
+          );
+          await appendLog("info", "AutoUnfollow", "待取消队列已全部执行完毕！", sourceUserId);
+        } else {
+          const jitterHoursMs = Math.floor((Math.random() - 0.3) * 25 * 60_000);
+          const nextIso = new Date(
+            Date.now() + settings.batch_interval_hours * 3600_000 + jitterHoursMs
+          ).toISOString();
+          await saveSchedulerSettings(
+            {
+              auto_status: "scheduled",
+              last_run_at: nowIso(),
+              next_run_at: nextIso,
+              pause_reason: ""
+            },
+            sourceUserId
+          );
+          await appendLog(
+            "info",
+            "AutoUnfollow",
+            `${summaryMsg} 下一批预计于 ${new Date(nextIso).toLocaleString()} 执行。`,
+            sourceUserId
+          );
+        }
+      }
+      onProgress?.({
+        phase: "complete",
+        message: summaryMsg,
+        current: targets.length,
+        total: targets.length,
+        skipped
+      });
+    } else {
+      await clearBatchCheckpoint(sourceUserId, checkpoint.batch_id);
+      onProgress?.({
+        phase: "stopped",
+        message: `已手动停止；${summaryMsg}`,
+        current: succeeded + failed + skipped,
+        total: targets.length,
+        skipped
+      });
+    }
+
+    return { succeeded, failed, skipped, total: targets.length };
+  } finally {
+    await releaseTaskLease(lease);
+  }
+}
