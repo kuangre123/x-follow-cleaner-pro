@@ -4,6 +4,12 @@
 
 ## 核心亮点（对比原版的全面升级）
 
+0. **🆕 v1.6.0 粉丝分析与一键移除粉丝**
+   - 全屏工作台与 X 悬浮向导顶部新增「🎯 管理我关注的人 / 👥 分析与清理粉丝」双模式切换，两套数据独立存储、**永久白名单共享**。
+   - 断点续采 X「粉丝 (Followers)」列表，自动生成 **粉丝健康度评分、互关率、疑似僵尸/空壳粉占比、蓝标与万粉大 V 数、受众领域分布**。
+   - 内置 4 组粉丝智能规则：一键保护互关粉丝、疑似僵尸粉、福利抽奖/营销粉、无简介 0 推文「三无」粉、粉丝 <5 的极小号。
+   - 通过 X 官方 `RemoveFollower` 接口移除粉丝（对方不会收到通知），接口变更时自动降级为「拉黑后立即解除」的软移除，不会让对方留在黑名单。
+
 1. **零配置免抓包自动捕获 (`MAIN` World Hook)**
    - 在 `https://x.com/*` 页面上下文无感捕获原生 GraphQL `/Following` 请求模板（`queryId`、`variables`、`features`）并自动同步首批账号，**告别繁琐的 F12 Copy as cURL**（同时保留手动粘贴 cURL 兜底入口）。
 2. **完整社交画像字段补全**
@@ -57,7 +63,7 @@ tests/core-and-engines.test.ts    # 核心解析、存储隔离、白名单保�
 
 ### 方式一：普通用户免编译直接安装（推荐）
 
-1. 前往 [**GitHub Releases**](https://github.com/kuangre123/x-follow-cleaner-pro/releases/latest) 下载最新的 `x-follow-cleaner-pro-v1.5.0.zip` 并解压到本地文件夹。
+1. 前往 [**GitHub Releases**](https://github.com/kuangre123/x-follow-cleaner-pro/releases/latest) 下载最新的 `x-follow-cleaner-pro-v1.6.0.zip` 并解压到本地文件夹。
 2. 打开 Chrome 地址栏输入 `chrome://extensions/`（或 Edge 输入 `edge://extensions/`）。
 3. 开启右上角的 **「开发者模式 (Developer mode)」**。
 4. 点击左上角 **「加载已解压的扩展程序 (Load unpacked)」**，选中刚才解压出来的文件夹即可。

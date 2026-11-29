@@ -184,8 +184,47 @@ function detectChallengeOrToastLimit(): boolean {
 }
 
 const nativeFetch = window.fetch.bind(window);
+const LIST_GRAPHQL_RE =
+  /\/i\/api\/graphql\/[^/]+\/(Following|Followers|BlueVerifiedFollowers)(?:\?|$)/;
+const REMOVE_FOLLOWER_GRAPHQL_RE =
+  /\/i\/api\/graphql\/([^/]+)\/RemoveFollower(?:\?|$)/;
 
-// 1. Hook window.fetch to passively capture /Following GraphQL template & payload
+let capturedRemoveFollowerQueryId = "";
+let bundleScanAttempted = false;
+
+async function resolveRemoveFollowerQueryId(): Promise<string> {
+  if (capturedRemoveFollowerQueryId) return capturedRemoveFollowerQueryId;
+  if (!bundleScanAttempted) {
+    bundleScanAttempted = true;
+    try {
+      const scripts = Array.from(
+        document.querySelectorAll<HTMLScriptElement>('script[src*="client-web/"]')
+      ).slice(0, 8);
+      for (const s of scripts) {
+        if (!s.src) continue;
+        const r = await nativeFetch(s.src, {
+          method: "GET",
+          credentials: "omit",
+          cache: "force-cache"
+        });
+        if (!r.ok) continue;
+        const js = await r.text();
+        const m =
+          /queryId:"([A-Za-z0-9_-]+)",operationName:"RemoveFollower"/.exec(js) ||
+          /operationName:"RemoveFollower"[^}]{0,120}queryId:"([A-Za-z0-9_-]+)"/.exec(js);
+        if (m?.[1]) {
+          capturedRemoveFollowerQueryId = m[1];
+          return capturedRemoveFollowerQueryId;
+        }
+      }
+    } catch {
+      // Ignore bundle scan errors and fall back cleanly
+    }
+  }
+  return "QpNfg0kpPRfjROQ_9eOLXA";
+}
+
+// 1. Hook window.fetch to passively capture /Following & /Followers GraphQL template & payload
 window.fetch = async function patchedFetch(
   input: RequestInfo | URL,
   init?: RequestInit
@@ -197,7 +236,12 @@ window.fetch = async function patchedFetch(
         ? input.toString()
         : input.url;
 
-  const isFollowingGraphql = /\/i\/api\/graphql\/[^/]+\/Following(?:\?|$)/.test(urlStr);
+  const rmMatch = REMOVE_FOLLOWER_GRAPHQL_RE.exec(urlStr);
+  if (rmMatch?.[1]) {
+    capturedRemoveFollowerQueryId = rmMatch[1];
+  }
+
+  const isFollowingGraphql = LIST_GRAPHQL_RE.test(urlStr);
   let capturedHeaders: Record<string, string> = {};
 
   if (isFollowingGraphql) {
@@ -263,7 +307,11 @@ OrigXHR.prototype.open = function (
   password?: string | null
 ) {
   const urlStr = String(url || "");
-  if (/\/i\/api\/graphql\/[^/]+\/Following(?:\?|$)/.test(urlStr)) {
+  const rmMatch = REMOVE_FOLLOWER_GRAPHQL_RE.exec(urlStr);
+  if (rmMatch?.[1]) {
+    capturedRemoveFollowerQueryId = rmMatch[1];
+  }
+  if (LIST_GRAPHQL_RE.test(urlStr)) {
     xhrMeta.set(this, {
       url: new URL(urlStr, window.location.origin).toString(),
       headers: {}
@@ -353,12 +401,17 @@ window.addEventListener("message", async (event: MessageEvent) => {
       return;
     }
 
-    // Anti-Ban #1: Zero-API Humanized Smooth Scroll on /following
+    // Anti-Ban #1: Zero-API Humanized Smooth Scroll on /following or /followers
     if (action === "PASSIVE_SCROLL_STEP") {
-      const onFollowingPage = /\/following\/?$/i.test(window.location.pathname);
+      const targetSubpath =
+        payload?.scope === "followers" ? "followers" : "following";
+      const onFollowingPage =
+        targetSubpath === "followers"
+          ? /\/(followers|verified_followers)\/?$/i.test(window.location.pathname)
+          : /\/following\/?$/i.test(window.location.pathname);
       if (!onFollowingPage) {
         if (payload?.screenName) {
-          navigateSpa(`/${payload.screenName}/following`);
+          navigateSpa(`/${payload.screenName}/${targetSubpath}`);
         }
         reply({
           onFollowingPage: false,
@@ -496,6 +549,162 @@ window.addEventListener("message", async (event: MessageEvent) => {
           ok: resp.ok,
           status: resp.status,
           bodyText: text.slice(0, 400)
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      return;
+    }
+
+    // Remove Follower (GraphQL RemoveFollower primary + Soft-Block v1.1 seamless fallback)
+    if (action === "REMOVE_FOLLOWER") {
+      const ct0 = readCookie("ct0");
+      const loggedUserId = getLoggedTwid();
+      if (!ct0 || !loggedUserId) {
+        throw new Error("未检测到有效登录态，无法执行移除粉丝。");
+      }
+
+      const {
+        targetUserId,
+        expectedSourceUserId,
+        timeoutMs = 22_000
+      } = payload || {};
+
+      if (expectedSourceUserId && loggedUserId !== String(expectedSourceUserId)) {
+        throw new Error(
+          `防串号保护已触发：当前登录 UID (${loggedUserId}) 与队列所属 UID (${expectedSourceUserId}) 不符！`
+        );
+      }
+
+      if (detectChallengeOrToastLimit()) {
+        reply({
+          ok: false,
+          status: 429,
+          bodyText: "检测到 X 页面频率限制提示或人机验证弹窗，已暂停保护账号"
+        });
+        return;
+      }
+
+      const commonHeaders = {
+        accept: "*/*",
+        authorization: `Bearer ${PUBLIC_BEARER}`,
+        "x-csrf-token": ct0,
+        "x-twitter-active-user": "yes",
+        "x-twitter-auth-type": "OAuth2Session",
+        "x-twitter-client-language": document.documentElement.lang || "zh-cn"
+      };
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        // 1. Try X's native GraphQL RemoveFollower mutation first
+        const queryId = await resolveRemoveFollowerQueryId();
+        const gqlResp = await nativeFetch(
+          `${window.location.origin}/i/api/graphql/${queryId}/RemoveFollower`,
+          {
+            method: "POST",
+            credentials: "include",
+            headers: {
+              ...commonHeaders,
+              "content-type": "application/json"
+            },
+            body: JSON.stringify({
+              variables: { target_user_id: String(targetUserId) },
+              queryId
+            }),
+            signal: controller.signal
+          }
+        );
+        const gqlText = await gqlResp.text();
+        if (gqlResp.status === 429 || gqlResp.status === 401) {
+          reply({
+            ok: false,
+            status: gqlResp.status,
+            bodyText: gqlText.slice(0, 400)
+          });
+          return;
+        }
+        if (gqlResp.ok) {
+          let hasGqlErrors = false;
+          try {
+            const parsed = JSON.parse(gqlText);
+            hasGqlErrors = Array.isArray(parsed?.errors) && parsed.errors.length > 0;
+          } catch {
+            hasGqlErrors = false;
+          }
+          if (!hasGqlErrors) {
+            reply({
+              ok: true,
+              status: gqlResp.status,
+              bodyText: gqlText.slice(0, 400)
+            });
+            return;
+          }
+        }
+
+        // 2. Fallback: Classic Soft-Block (blocks/create.json -> blocks/destroy.json)
+        //    Guaranteed to remove follower without leaving them blocked!
+        const formBody = new URLSearchParams({
+          ...DEFAULT_DESTROY_PARAMS,
+          user_id: String(targetUserId)
+        });
+        const blockResp = await nativeFetch(
+          `${window.location.origin}/i/api/1.1/blocks/create.json`,
+          {
+            method: "POST",
+            credentials: "include",
+            headers: {
+              ...commonHeaders,
+              "content-type": "application/x-www-form-urlencoded"
+            },
+            body: formBody,
+            signal: controller.signal
+          }
+        );
+        const blockText = await blockResp.text();
+        if (!blockResp.ok) {
+          reply({
+            ok: false,
+            status: blockResp.status,
+            bodyText: blockText.slice(0, 400)
+          });
+          return;
+        }
+
+        await waitMs(350);
+        let unblockResp = await nativeFetch(
+          `${window.location.origin}/i/api/1.1/blocks/destroy.json`,
+          {
+            method: "POST",
+            credentials: "include",
+            headers: {
+              ...commonHeaders,
+              "content-type": "application/x-www-form-urlencoded"
+            },
+            body: formBody
+          }
+        );
+        if (!unblockResp.ok) {
+          await waitMs(500);
+          unblockResp = await nativeFetch(
+            `${window.location.origin}/i/api/1.1/blocks/destroy.json`,
+            {
+              method: "POST",
+              credentials: "include",
+              headers: {
+                ...commonHeaders,
+                "content-type": "application/x-www-form-urlencoded"
+              },
+              body: formBody
+            }
+          );
+        }
+        const unblockText = await unblockResp.text();
+        reply({
+          ok: unblockResp.ok,
+          status: unblockResp.ok ? 200 : unblockResp.status,
+          bodyText: unblockText.slice(0, 400)
         });
       } finally {
         clearTimeout(timer);

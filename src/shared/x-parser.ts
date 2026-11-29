@@ -72,6 +72,9 @@ export function extractUsersFromFollowingPayload(payload: unknown): BaseAccountR
     const followedBy = Boolean(
       perspectives.followed_by ?? legacy.followed_by ?? false
     );
+    const following = Boolean(
+      perspectives.following ?? legacy.following ?? false
+    );
 
     const followersCount =
       counts.followers ?? legacy.followers_count ?? null;
@@ -88,6 +91,7 @@ export function extractUsersFromFollowingPayload(payload: unknown): BaseAccountR
       avatar_url: avatarUrl,
       bio,
       followed_by: followedBy,
+      following,
       is_blue_verified: Boolean(user.is_blue_verified),
       verified_type: String(
         user.verification?.verified_type || legacy.verified_type || ""
@@ -143,12 +147,14 @@ export function parseFollowingTemplateFromRequest(
     return null;
   }
 
-  const match = /\/i\/api\/graphql\/([^/]+)\/Following(?:\?|$)/.exec(
+  const match = /\/i\/api\/graphql\/([^/]+)\/(Following|Followers|BlueVerifiedFollowers)(?:\?|$)/.exec(
     parsedUrl.pathname
   );
   if (!match) return null;
 
   const queryId = match[1];
+  const opName = match[2];
+  const scope = opName === "Following" ? "following" : "followers";
   const variablesText = parsedUrl.searchParams.get("variables");
   if (!variablesText) return null;
 
@@ -180,6 +186,7 @@ export function parseFollowingTemplateFromRequest(
   delete cleanVariables.cursor;
 
   return {
+    scope,
     endpoint: `${parsedUrl.origin}${parsedUrl.pathname}`,
     query_id: queryId,
     source_user_id: sourceUserId,
@@ -200,7 +207,7 @@ export function parseFollowingTemplateFromCurl(curlText: string): FollowingCaptu
     "manual_curl"
   );
   if (!template) {
-    throw new Error("请粘贴 Network 中名称包含 Following 的有效 GraphQL cURL。");
+    throw new Error("请粘贴 Network 中名称包含 Following 或 Followers 的有效 GraphQL cURL。");
   }
   return template;
 }

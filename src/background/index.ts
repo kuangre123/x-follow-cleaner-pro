@@ -1,7 +1,7 @@
 import { parsePublicProfileHtml } from "../shared/x-parser";
 import { classifyBatchWithLlm } from "../shared/ai-classifier";
 import { requestAutoStartUnfollow } from "../shared/storage";
-import type { AiProviderSettings, MergedAccount } from "../shared/types";
+import type { AiProviderSettings, ListScope, MergedAccount } from "../shared/types";
 
 const AUTO_ALARM_NAME = "xfc-pro-auto-unfollow-alarm";
 
@@ -53,8 +53,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "XFC_LAUNCH_AND_RUN_UNFOLLOW") {
     const sourceUserId = String(message.sourceUserId || "").trim();
+    const scope: ListScope =
+      message.scope === "followers" ? "followers" : "following";
     (async () => {
-      await requestAutoStartUnfollow(sourceUserId);
+      await requestAutoStartUnfollow(sourceUserId, scope);
       const xTabs = await chrome.tabs.query({
         url: ["https://x.com/*", "https://twitter.com/*"]
       });
@@ -67,11 +69,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         chrome.tabs
           .sendMessage(targetTab.id!, {
             type: "XFC_AUTO_START_UNFOLLOW_NOW",
-            sourceUserId
+            sourceUserId,
+            scope
           })
           .catch(() => {});
       } else {
-        await chrome.tabs.create({ url: "https://x.com/following", active: true });
+        await chrome.tabs.create({
+          url: scope === "followers" ? "https://x.com/followers" : "https://x.com/following",
+          active: true
+        });
       }
       sendResponse({ ok: true });
     })().catch((err) =>

@@ -1,6 +1,7 @@
 import type {
   DatasetSnapshot,
   FollowingCaptureTemplate,
+  ListScope,
   ProbeRecord,
   ProgressUpdate,
   UnfollowBatchCheckpoint,
@@ -26,7 +27,7 @@ import {
 } from "./storage";
 import { isNumericId, nowIso, sleep } from "./utils";
 import { extractBottomCursor, extractUsersFromFollowingPayload } from "./x-parser";
-import { isAccountChecked, MAX_PROBE_BATCH_SIZE } from "./smart-rules";
+import { isAccountChecked, isMutualForScope, MAX_PROBE_BATCH_SIZE } from "./smart-rules";
 import {
   computeCoffeeBreakMs,
   computeHumanizedDelayMs,
@@ -41,7 +42,7 @@ export interface PageRpcBridge {
     screenName: string;
     pathname?: string;
   }>;
-  passiveScrollStep?(args: { screenName?: string }): Promise<{
+  passiveScrollStep?(args: { screenName?: string; scope?: ListScope }): Promise<{
     onFollowingPage: boolean;
     reachedBottom: boolean;
     rateLimitedOrChallenge?: boolean;
@@ -51,6 +52,16 @@ export interface PageRpcBridge {
     targetUserId: string;
     targetScreenName: string;
     expectedSourceUserId: string;
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    bodyText: string;
+  }>;
+  removeFollower?(args: {
+    targetUserId: string;
+    targetScreenName?: string;
+    expectedSourceUserId: string;
+    timeoutMs?: number;
   }): Promise<{
     ok: boolean;
     status: number;
@@ -107,7 +118,7 @@ export function isDeferredHttpStatus(status: number): boolean {
 export function isUnavailableAccountError(status: number, detail: string): boolean {
   if (status === 410) return true;
   if (![400, 404, 409, 422].includes(status)) return false;
-  return /user not found|account (?:does not|doesn't) exist|page does not exist|no user matches|not following|not friends|suspend|deactivat|账号不存在|用户不存在|已注销|已冻结|未关注/i.test(
+  return /user not found|account (?:does not|doesn't) exist|page does not exist|no user matches|not following|not friends|not a follower|isn't following|suspend|deactivat|账号不存在|用户不存在|已注销|已冻结|未关注/i.test(
     detail
   );
 }
@@ -134,11 +145,14 @@ export class TaskController {
  * passively records X's own GraphQL responses.
  */
 export async function runPassiveScrollExport(options: {
+  scope?: ListScope;
   rpc: PageRpcBridge;
   controller: TaskController;
   onProgress?: (u: ProgressUpdate) => void;
 }): Promise<DatasetSnapshot> {
   const { rpc, controller, onProgress } = options;
+  const scope: ListScope = options.scope === "followers" ? "followers" : "following";
+  const pageTitle = scope === "followers" ? "粉丝" : "正在关注";
   if (!rpc.passiveScrollStep) {
     throw new Error("当前环境不支持页面平滑滚动辅助。");
   }
@@ -150,14 +164,14 @@ export async function runPassiveScrollExport(options: {
 
   onProgress?.({
     phase: "start",
-    message: "🛡 零请求防封滚动已启动：完全由 X 原生页面加载数据，零脚本伪造请求…"
+    message: `🛡 零请求防封滚动已启动：完全由 X 原生页面加载「${pageTitle}」数据…`
   });
 
   let idleRounds = 0;
-  let lastCount = (await loadDataset(auth.loggedUserId)).accounts.length;
+  let lastCount = (await loadDataset(auth.loggedUserId, scope)).accounts.length;
 
   while (!controller.stopRequested) {
-    const step = await rpc.passiveScrollStep({ screenName: auth.screenName });
+    const step = await rpc.passiveScrollStep({ screenName: auth.screenName, scope });
 
     if (step.rateLimitedOrChallenge) {
       throw new Error("检测到 X 页面限流提示或验证框，已立即停止滚动保护账号。");
@@ -166,7 +180,7 @@ export async function runPassiveScrollExport(options: {
     if (!step.onFollowingPage) {
       onProgress?.({
         phase: "request",
-        message: "正在切入你的「正在关注」列表页，请保持页面在前台…"
+        message: `正在切入你的「${pageTitle}」列表页，请保持页面在前台…`
       });
       await controller.waitInterruptible(2600);
       continue;
@@ -176,9 +190,9 @@ export async function runPassiveScrollExport(options: {
     const pauseMs = 2300 + Math.floor(Math.random() * 2500);
     await controller.waitInterruptible(pauseMs);
 
-    const ds = await loadDataset(auth.loggedUserId);
+    const ds = await loadDataset(auth.loggedUserId, scope);
     const currentCount = ds.accounts.length;
-    const mutuals = ds.accounts.filter((a) => a.followed_by).length;
+    const mutuals = ds.accounts.filter((a) => isMutualForScope(a, scope)).length;
 
     if (currentCount > lastCount) {
       idleRounds = 0;
@@ -189,24 +203,25 @@ export async function runPassiveScrollExport(options: {
 
     onProgress?.({
       phase: "progress",
-      message: `🛡 拟人平滑浏览中：已静默收集 ${currentCount} 人（互关 ${mutuals} 人，0 额外请求）`,
+      message: `🛡 拟人平滑浏览中：已静默收集${pageTitle} ${currentCount} 人（互关 ${mutuals} 人，0 额外请求）`,
       current: currentCount
     });
 
     if (idleRounds >= 3) {
       await upsertBaseAccounts(auth.loggedUserId, [], {
+        scope,
         completed_following: true
       });
-      const finalDs = await loadDataset(auth.loggedUserId);
+      const finalDs = await loadDataset(auth.loggedUserId, scope);
       await appendLog(
         "info",
         "PassiveExport",
-        `零请求拟人滚动采集到底部完成，共收集 ${finalDs.accounts.length} 人。`,
+        `零请求拟人滚动采集「${pageTitle}」到底部完成，共收集 ${finalDs.accounts.length} 人。`,
         auth.loggedUserId
       );
       onProgress?.({
         phase: "complete",
-        message: `✓ 零请求采集完成！共导出 ${finalDs.accounts.length} 人（互关 ${mutuals} 人）`,
+        message: `✓ 零请求采集完成！共导出${pageTitle} ${finalDs.accounts.length} 人（互关 ${mutuals} 人）`,
         current: finalDs.accounts.length,
         total: finalDs.accounts.length
       });
@@ -214,16 +229,17 @@ export async function runPassiveScrollExport(options: {
     }
   }
 
-  const stoppedDs = await loadDataset(auth.loggedUserId);
+  const stoppedDs = await loadDataset(auth.loggedUserId, scope);
   onProgress?.({
     phase: "stopped",
-    message: `已停止滚动辅助，当前已静默收集 ${stoppedDs.accounts.length} 人`,
+    message: `已停止滚动辅助，当前已静默收集${pageTitle} ${stoppedDs.accounts.length} 人`,
     current: stoppedDs.accounts.length
   });
   return stoppedDs;
 }
 
 export async function runFollowingExport(options: {
+  scope?: ListScope;
   template: FollowingCaptureTemplate;
   rpc: PageRpcBridge;
   controller: TaskController;
@@ -232,20 +248,24 @@ export async function runFollowingExport(options: {
   jitterVerifyLease?: boolean;
 }): Promise<DatasetSnapshot> {
   const { template, rpc, controller, onProgress } = options;
+  const scope: ListScope =
+    options.scope || (template.scope === "followers" ? "followers" : "following");
+  const listLabel = scope === "followers" ? "粉丝列表" : "关注列表";
+  const logScope = scope === "followers" ? "Followers" : "Following";
   const sourceUserId = template.source_user_id;
   if (!isNumericId(sourceUserId)) {
-    throw new Error("Following 请求模板缺少有效的 userId。");
+    throw new Error(`${listLabel}请求模板缺少有效的 userId。`);
   }
 
   const lease = await acquireTaskLease(
     sourceUserId,
-    "following",
+    scope === "followers" ? "followers" : "following",
     90_000,
     options.jitterVerifyLease ?? true
   );
 
   try {
-    let dataset = await loadDataset(sourceUserId);
+    let dataset = await loadDataset(sourceUserId, scope);
     const restartFromTop = Boolean(options.forceRestart) || dataset.completed_following;
     let cursor = restartFromTop ? "" : dataset.following_cursor || "";
     let page = restartFromTop ? 0 : dataset.following_page || 0;
@@ -255,21 +275,21 @@ export async function runFollowingExport(options: {
       phase: "start",
       message: cursor
         ? `📍 已定位断点（跳过已采的 ${dataset.accounts.length} 人，直接从第 ${page + 1} 页接着采）…`
-        : `准备导出关注列表（当前已存 ${dataset.accounts.length} 人）…`,
+        : `准备导出${listLabel}（当前已存 ${dataset.accounts.length} 人）…`,
       current: dataset.accounts.length
     });
     await appendLog(
       "info",
-      "Following",
+      logScope,
       cursor
-        ? `从断点游标继续导出（已存 ${dataset.accounts.length} 人，页码 ${page + 1}）`
-        : "从头开始分页导出关注列表",
+        ? `从断点游标继续导出${listLabel}（已存 ${dataset.accounts.length} 人，页码 ${page + 1}）`
+        : `从头开始分页导出${listLabel}`,
       sourceUserId
     );
 
     while (!controller.stopRequested && !completed) {
       if (!(await heartbeatTaskLease(lease))) {
-        throw new Error("关注导出任务锁已失效，已安全停止。");
+        throw new Error(`${listLabel}导出任务锁已失效，已安全停止。`);
       }
 
       const variables: Record<string, unknown> = {
@@ -285,7 +305,7 @@ export async function runFollowingExport(options: {
         phase: "request",
         message: cursor
           ? `正在从断点向后拉取第 ${page + 1} 页…（累计已存 ${dataset.accounts.length} 人）`
-          : `正在拉取第 1 页关注数据…`,
+          : `正在拉取第 1 页${listLabel}数据…`,
         current: dataset.accounts.length
       });
 
@@ -298,11 +318,11 @@ export async function runFollowingExport(options: {
       });
 
       if (resp.status === 429) {
-        await appendLog("warn", "Following", "触发 429 频率限制，已保存精确断点游标。", sourceUserId);
+        await appendLog("warn", logScope, "触发 429 频率限制，已保存精确断点游标。", sourceUserId);
         throw new Error("X 接口返回 429 限流，已锁定当前断点位置，稍后点继续将直接从此处接着采！");
       }
       if (!resp.ok) {
-        throw new Error(`Following 请求失败 (HTTP ${resp.status})：请刷新一次关注页重新捕获接口后再试`);
+        throw new Error(`${listLabel}请求失败 (HTTP ${resp.status})：请刷新一次对应页面重新捕获接口后再试`);
       }
 
       const incoming = extractUsersFromFollowingPayload(resp.data);
@@ -316,13 +336,16 @@ export async function runFollowingExport(options: {
         incoming.length === 0;
 
       const savedBase = await upsertBaseAccounts(sourceUserId, incoming, {
+        scope,
         completed_following: completed,
         following_cursor: completed ? "" : cursor,
         following_page: page,
-        captured_template: template
+        captured_template: { ...template, scope }
       });
 
-      const mutualCount = savedBase.accounts.filter((a) => a.followed_by).length;
+      const mutualCount = savedBase.accounts.filter((a) =>
+        isMutualForScope(a, scope)
+      ).length;
       const newlyAdded = savedBase.newly_added_count;
 
       onProgress?.({
@@ -336,7 +359,7 @@ export async function runFollowingExport(options: {
         total: completed ? savedBase.accounts.length : undefined
       });
 
-      dataset = await loadDataset(sourceUserId);
+      dataset = await loadDataset(sourceUserId, scope);
 
       if (!completed && !controller.stopRequested) {
         // Fast-forward slightly quicker (700ms) if skipping already-known pages, otherwise 1.1~1.9s
@@ -354,9 +377,9 @@ export async function runFollowingExport(options: {
         message: `已暂停导出，当前保存 ${dataset.accounts.length} 人，随时可断点续传`,
         current: dataset.accounts.length
       });
-      await appendLog("warn", "Following", `用户手动暂停，已保存 ${dataset.accounts.length} 人。`, sourceUserId);
+      await appendLog("warn", logScope, `用户手动暂停，已保存 ${dataset.accounts.length} 人。`, sourceUserId);
     } else {
-      await appendLog("info", "Following", `关注列表全部导出完成，共 ${dataset.accounts.length} 人。`, sourceUserId);
+      await appendLog("info", logScope, `${listLabel}全部导出完成，共 ${dataset.accounts.length} 人。`, sourceUserId);
     }
 
     return dataset;
@@ -559,6 +582,7 @@ export async function runProfileProbe(options: {
 
 export async function runUnfollowBatch(options: {
   sourceUserId?: string;
+  scope?: ListScope;
   batchSize?: number;
   intervalMs?: number;
   deferMs?: number;
@@ -579,10 +603,16 @@ export async function runUnfollowBatch(options: {
   total: number;
 }> {
   const { controller, onProgress } = options;
-  const dataset = await loadDataset(options.sourceUserId);
+  const scope: ListScope = options.scope === "followers" ? "followers" : "following";
+  const isFollowers = scope === "followers";
+  const actionLabel = isFollowers ? "移除粉丝" : "取消关注";
+  const shortVerb = isFollowers ? "移除" : "取关";
+  const logScope = isFollowers ? "RemoveFollower" : "Unfollow";
+
+  const dataset = await loadDataset(options.sourceUserId, scope);
   const sourceUserId = dataset.source_user_id;
   if (!isNumericId(sourceUserId)) {
-    throw new Error("没有活动账号，请先导出关注列表。");
+    throw new Error(`没有活动账号，请先导出${isFollowers ? "粉丝" : "关注"}列表。`);
   }
 
   const auth = await options.rpc.getAuthState();
@@ -608,7 +638,7 @@ export async function runUnfollowBatch(options: {
   // Anti-Ban #4: Pre-flight Rolling 24h Daily Safety Cap Check!
   const initialQuota = computeRolling24hQuota(dataset.accounts, dailyCap);
   if (initialQuota.exhausted) {
-    const capMsg = `🛡 已触发 24 小时防封安全熔断（过去 24h 已取关 ${initialQuota.usedLast24h}/${initialQuota.dailyCap} 人）`;
+    const capMsg = `🛡 已触发 24 小时防封安全熔断（过去 24h 已${shortVerb} ${initialQuota.usedLast24h}/${initialQuota.dailyCap} 人）`;
     if (mode === "auto") {
       const resumeIso =
         initialQuota.nextSlotFreeAt ||
@@ -636,7 +666,7 @@ export async function runUnfollowBatch(options: {
 
   const lease = await acquireTaskLease(
     sourceUserId,
-    "unfollow",
+    isFollowers ? "remove-follower" : "unfollow",
     120_000,
     options.jitterVerifyLease ?? true
   );
@@ -646,20 +676,23 @@ export async function runUnfollowBatch(options: {
 
   try {
     const whitelist = await loadWhitelistSet(sourceUserId);
-    const queue = await loadUnfollowQueue(sourceUserId);
+    const queue = await loadUnfollowQueue(sourceUserId, scope);
 
     if (options.resumeBatchId) {
-      const saved = await loadBatchCheckpoint(sourceUserId);
+      const saved = await loadBatchCheckpoint(sourceUserId, scope);
       if (!saved || saved.batch_id !== options.resumeBatchId) {
         throw new Error("未找到可恢复的原批次检查点。");
       }
-      checkpoint = await saveBatchCheckpoint({
-        ...saved,
-        status: "running",
-        interrupt_reason: "",
-        defer_reason: "",
-        resume_after: ""
-      });
+      checkpoint = await saveBatchCheckpoint(
+        {
+          ...saved,
+          status: "running",
+          interrupt_reason: "",
+          defer_reason: "",
+          resume_after: ""
+        },
+        scope
+      );
     } else {
       // Cap batchSize to remaining 24h quota so all queued items up to dailyCap execute in one continuous run!
       const requestedBatchSize = Math.min(
@@ -679,27 +712,32 @@ export async function runUnfollowBatch(options: {
         .slice(0, effectiveBatchSize);
 
       if (runnable.length === 0) {
-        throw new Error("当前待取消队列中没有可执行的账号（请先在管理工作台标记「待取消」）。");
+        throw new Error(
+          `当前待${shortVerb}队列中没有可执行的账号（请先在管理工作台标记「待${shortVerb}」）。`
+        );
       }
 
-      checkpoint = await saveBatchCheckpoint({
-        schema_version: 2,
-        batch_id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        source_user_id: sourceUserId,
-        mode,
-        status: "running",
-        started_at: nowIso(),
-        updated_at: nowIso(),
-        interval_ms: baseIntervalMs,
-        targets: runnable.map((r) => ({
-          account_id: r.account_id,
-          screen_name: r.screen_name,
-          name: r.name
-        })),
-        results: {},
-        attempts: {},
-        current_account_id: ""
-      });
+      checkpoint = await saveBatchCheckpoint(
+        {
+          schema_version: 2,
+          batch_id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          source_user_id: sourceUserId,
+          mode,
+          status: "running",
+          started_at: nowIso(),
+          updated_at: nowIso(),
+          interval_ms: baseIntervalMs,
+          targets: runnable.map((r) => ({
+            account_id: r.account_id,
+            screen_name: r.screen_name,
+            name: r.name
+          })),
+          results: {},
+          attempts: {},
+          current_account_id: ""
+        },
+        scope
+      );
     }
 
     const targets = checkpoint.targets;
@@ -712,14 +750,17 @@ export async function runUnfollowBatch(options: {
     let itemsSinceCoffeeBreak = 0;
     let nextBreakThreshold = nextCoffeeBreakThreshold();
 
-    const methodLabel =
-      unfollowMethod === "dom_click" ? "🔒 原生 DOM 拟人点击" : "⚡ REST 接口";
+    const methodLabel = isFollowers
+      ? "🛡 官方移除粉丝接口"
+      : unfollowMethod === "dom_click"
+        ? "🔒 原生 DOM 拟人点击"
+        : "⚡ REST 接口";
 
     onProgress?.({
       phase: options.resumeBatchId ? "resume" : "start",
       message: options.resumeBatchId
         ? `恢复未完成批次（${methodLabel}）…`
-        : `启动取关批次（${methodLabel}）：共 ${targets.length} 人 · 24h 剩余额度 ${initialQuota.remaining}/${initialQuota.dailyCap}`,
+        : `启动${actionLabel}批次（${methodLabel}）：共 ${targets.length} 人 · 24h 剩余额度 ${initialQuota.remaining}/${initialQuota.dailyCap}`,
       current: Object.keys(checkpoint.results).length,
       total: targets.length
     });
@@ -731,11 +772,11 @@ export async function runUnfollowBatch(options: {
       if (checkpoint.results[id]) continue;
 
       if (!(await heartbeatTaskLease(lease))) {
-        throw new Error("取关任务租约已失效，批次安全中止。");
+        throw new Error(`${actionLabel}任务租约已失效，批次安全中止。`);
       }
 
       // Per-item rolling 24h quota check + whitelist hard-guard
-      const liveDs = await loadDataset(sourceUserId);
+      const liveDs = await loadDataset(sourceUserId, scope);
       const liveQuota = computeRolling24hQuota(liveDs.accounts, dailyCap);
       if (liveQuota.exhausted) {
         await appendLog(
@@ -751,11 +792,11 @@ export async function runUnfollowBatch(options: {
       if (freshWhitelist.has(id)) {
         checkpoint.results[id] = "skipped_whitelisted";
         checkpoint.current_account_id = "";
-        checkpoint = await saveBatchCheckpoint(checkpoint);
+        checkpoint = await saveBatchCheckpoint(checkpoint, scope);
         skipped += 1;
         await appendLog(
           "info",
-          "Unfollow",
+          logScope,
           `@${target.screen_name} 位于永久白名单中，已自动保护跳过。`,
           sourceUserId
         );
@@ -766,16 +807,20 @@ export async function runUnfollowBatch(options: {
       while (!finishedTarget && !controller.stopRequested) {
         const prevAttempts = Number(checkpoint.attempts[id] || 0);
         if (prevAttempts >= maxAttempts) {
-          await saveUnfollowHistory(sourceUserId, [
-            {
-              account_id: id,
-              unfollow_status: "skipped_unknown",
-              unfollow_error: "连续重试后结果仍无法确认，已安全跳过"
-            }
-          ]);
+          await saveUnfollowHistory(
+            sourceUserId,
+            [
+              {
+                account_id: id,
+                unfollow_status: "skipped_unknown",
+                unfollow_error: "连续重试后结果仍无法确认，已安全跳过"
+              }
+            ],
+            { scope }
+          );
           checkpoint.results[id] = "skipped_unknown";
           checkpoint.current_account_id = "";
-          checkpoint = await saveBatchCheckpoint(checkpoint);
+          checkpoint = await saveBatchCheckpoint(checkpoint, scope);
           skipped += 1;
           finishedTarget = true;
           break;
@@ -783,21 +828,25 @@ export async function runUnfollowBatch(options: {
 
         checkpoint.attempts[id] = prevAttempts + 1;
         checkpoint.current_account_id = id;
-        checkpoint = await saveBatchCheckpoint(checkpoint);
+        checkpoint = await saveBatchCheckpoint(checkpoint, scope);
 
-        await saveUnfollowHistory(sourceUserId, [
-          {
-            account_id: id,
-            unfollow_status: "executing",
-            unfollow_started_at: nowIso(),
-            unfollow_attempt_count: prevAttempts + 1,
-            unfollow_error: ""
-          }
-        ]);
+        await saveUnfollowHistory(
+          sourceUserId,
+          [
+            {
+              account_id: id,
+              unfollow_status: "executing",
+              unfollow_started_at: nowIso(),
+              unfollow_attempt_count: prevAttempts + 1,
+              unfollow_error: ""
+            }
+          ],
+          { scope }
+        );
 
         onProgress?.({
           phase: "request",
-          message: `${unfollowMethod === "dom_click" ? "🖱 拟人点击" : "请求"} (${i + 1}/${targets.length})：@${target.screen_name}${prevAttempts > 0 ? ` [重试 ${prevAttempts}/2]` : ""}`,
+          message: `${isFollowers ? "🧹 移除粉丝" : unfollowMethod === "dom_click" ? "🖱 拟人点击" : "请求"} (${i + 1}/${targets.length})：@${target.screen_name}${prevAttempts > 0 ? ` [重试 ${prevAttempts}/2]` : ""}`,
           current: Object.keys(checkpoint.results).length,
           total: targets.length
         });
@@ -806,7 +855,17 @@ export async function runUnfollowBatch(options: {
         let transportError = "";
 
         try {
-          if (unfollowMethod === "dom_click" && options.rpc.domUnfollowUser) {
+          if (isFollowers) {
+            if (!options.rpc.removeFollower) {
+              throw new Error("当前运行桥接缺少移除粉丝接口 (removeFollower)。");
+            }
+            destroyRes = await options.rpc.removeFollower({
+              targetUserId: id,
+              targetScreenName: target.screen_name,
+              expectedSourceUserId: sourceUserId,
+              timeoutMs: 25_000
+            });
+          } else if (unfollowMethod === "dom_click" && options.rpc.domUnfollowUser) {
             destroyRes = await options.rpc.domUnfollowUser({
               targetUserId: id,
               targetScreenName: target.screen_name,
@@ -821,23 +880,31 @@ export async function runUnfollowBatch(options: {
           }
         } catch (err: any) {
           transportError = err?.message || String(err);
-          if (transportError.includes("防串号") || transportError.includes("账号不一致")) {
+          if (
+            transportError.includes("防串号") ||
+            transportError.includes("账号不一致") ||
+            transportError.includes("缺少移除粉丝接口")
+          ) {
             throw err;
           }
         }
 
         if (!destroyRes) {
           if (checkpoint.attempts[id] >= maxAttempts || controller.stopRequested) {
-            await saveUnfollowHistory(sourceUserId, [
-              {
-                account_id: id,
-                unfollow_status: "skipped_unknown",
-                unfollow_error: transportError || "网络中断或超时，结果未知"
-              }
-            ]);
+            await saveUnfollowHistory(
+              sourceUserId,
+              [
+                {
+                  account_id: id,
+                  unfollow_status: "skipped_unknown",
+                  unfollow_error: transportError || "网络中断或超时，结果未知"
+                }
+              ],
+              { scope }
+            );
             checkpoint.results[id] = "skipped_unknown";
             checkpoint.current_account_id = "";
-            checkpoint = await saveBatchCheckpoint(checkpoint);
+            checkpoint = await saveBatchCheckpoint(checkpoint, scope);
             skipped += 1;
             finishedTarget = true;
             break;
@@ -861,15 +928,19 @@ export async function runUnfollowBatch(options: {
           checkpoint.defer_reason = formattedErr;
           checkpoint.deferred_http_status = destroyRes.status;
           checkpoint.attempts[id] = 0;
-          await saveBatchCheckpoint(checkpoint);
-          await saveUnfollowHistory(sourceUserId, [
-            {
-              account_id: id,
-              unfollow_status: "failed",
-              unfollow_http_status: destroyRes.status,
-              unfollow_error: `${formattedErr}（自动计划已延后）`
-            }
-          ]);
+          await saveBatchCheckpoint(checkpoint, scope);
+          await saveUnfollowHistory(
+            sourceUserId,
+            [
+              {
+                account_id: id,
+                unfollow_status: "failed",
+                unfollow_http_status: destroyRes.status,
+                unfollow_error: `${formattedErr}（自动计划已延后）`
+              }
+            ],
+            { scope }
+          );
           await saveSchedulerSettings(
             {
               auto_status: "scheduled",
@@ -890,37 +961,45 @@ export async function runUnfollowBatch(options: {
         }
 
         if (!destroyRes.ok && isUnavailableAccountError(destroyRes.status, errSummary)) {
-          await saveUnfollowHistory(sourceUserId, [
-            {
-              account_id: id,
-              unfollow_status: "skipped_unavailable",
-              unfollow_http_status: destroyRes.status,
-              unfollow_error: `${formattedErr}（账号不可用或已非关注状态）`
-            }
-          ]);
+          await saveUnfollowHistory(
+            sourceUserId,
+            [
+              {
+                account_id: id,
+                unfollow_status: "skipped_unavailable",
+                unfollow_http_status: destroyRes.status,
+                unfollow_error: `${formattedErr}（账号不可用或状态已变更）`
+              }
+            ],
+            { scope }
+          );
           checkpoint.results[id] = "skipped_unavailable";
           checkpoint.current_account_id = "";
-          checkpoint = await saveBatchCheckpoint(checkpoint);
+          checkpoint = await saveBatchCheckpoint(checkpoint, scope);
           skipped += 1;
           finishedTarget = true;
           break;
         }
 
         const finalStatus = destroyRes.ok ? "success" : "failed";
-        await saveUnfollowHistory(sourceUserId, [
-          {
-            account_id: id,
-            unfollow_status: finalStatus,
-            unfollowed_at: destroyRes.ok ? nowIso() : "",
-            unfollow_http_status: destroyRes.status,
-            unfollow_error: formattedErr
-          }
-        ]);
-        await rebuildUnfollowQueue(sourceUserId);
+        await saveUnfollowHistory(
+          sourceUserId,
+          [
+            {
+              account_id: id,
+              unfollow_status: finalStatus,
+              unfollowed_at: destroyRes.ok ? nowIso() : "",
+              unfollow_http_status: destroyRes.status,
+              unfollow_error: formattedErr
+            }
+          ],
+          { scope }
+        );
+        await rebuildUnfollowQueue(sourceUserId, scope);
 
         checkpoint.results[id] = finalStatus;
         checkpoint.current_account_id = "";
-        checkpoint = await saveBatchCheckpoint(checkpoint);
+        checkpoint = await saveBatchCheckpoint(checkpoint, scope);
 
         if (destroyRes.ok) {
           succeeded += 1;
@@ -933,7 +1012,7 @@ export async function runUnfollowBatch(options: {
         const doneCount = Object.keys(checkpoint.results).length;
         onProgress?.({
           phase: doneCount >= targets.length ? "complete" : "progress",
-          message: `进度 ${doneCount}/${targets.length}：@${target.screen_name} ${destroyRes.ok ? "已安全取关 ✓" : `未完成 (${formattedErr})`}`,
+          message: `进度 ${doneCount}/${targets.length}：@${target.screen_name} ${destroyRes.ok ? `已安全${actionLabel} ✓` : `未完成 (${formattedErr})`}`,
           current: doneCount,
           total: targets.length,
           skipped
@@ -941,8 +1020,8 @@ export async function runUnfollowBatch(options: {
 
         await appendLog(
           destroyRes.ok ? "info" : "warn",
-          "Unfollow",
-          `[${unfollowMethod === "dom_click" ? "DOM点击" : "API"}] @${target.screen_name} ${destroyRes.ok ? "取消关注成功" : formattedErr}`,
+          logScope,
+          `[${isFollowers ? "RemoveFollower" : unfollowMethod === "dom_click" ? "DOM点击" : "API"}] @${target.screen_name} ${destroyRes.ok ? `${actionLabel}成功` : formattedErr}`,
           sourceUserId
         );
 
@@ -982,9 +1061,9 @@ export async function runUnfollowBatch(options: {
 
     const summaryMsg = `本批结束：成功 ${succeeded} 人，失败 ${failed} 人，跳过 ${skipped} 人。`;
     if (!controller.stopRequested) {
-      await clearBatchCheckpoint(sourceUserId, checkpoint.batch_id);
+      await clearBatchCheckpoint(sourceUserId, checkpoint.batch_id, scope);
       if (mode === "auto") {
-        const remainingQueue = (await loadUnfollowQueue(sourceUserId)).filter(
+        const remainingQueue = (await loadUnfollowQueue(sourceUserId, scope)).filter(
           (q) => !["skipped_unknown", "skipped_unavailable"].includes(q.status)
         );
         const settings = await loadSchedulerSettings(sourceUserId);
@@ -998,7 +1077,7 @@ export async function runUnfollowBatch(options: {
             },
             sourceUserId
           );
-          await appendLog("info", "AutoUnfollow", "待取消队列已全部执行完毕！", sourceUserId);
+          await appendLog("info", "AutoUnfollow", `待${shortVerb}队列已全部执行完毕！`, sourceUserId);
         } else {
           const jitterHoursMs = Math.floor((Math.random() - 0.3) * 25 * 60_000);
           const nextIso = new Date(
@@ -1029,7 +1108,7 @@ export async function runUnfollowBatch(options: {
         skipped
       });
     } else {
-      await clearBatchCheckpoint(sourceUserId, checkpoint.batch_id);
+      await clearBatchCheckpoint(sourceUserId, checkpoint.batch_id, scope);
       onProgress?.({
         phase: "stopped",
         message: `已手动停止；${summaryMsg}`,

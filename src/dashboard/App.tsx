@@ -7,8 +7,10 @@ import React, {
   useState
 } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  BarChart3,
   Check,
   CheckCircle2,
   Download,
@@ -22,10 +24,13 @@ import {
   Sparkles,
   Trash2,
   Undo2,
-  Upload
+  Upload,
+  UserCheck,
+  Users
 } from "lucide-react";
 import type {
   DatasetSnapshot,
+  ListScope,
   ProgressUpdate,
   ReviewStatus
 } from "../shared/types";
@@ -34,6 +39,7 @@ import {
   createEmptyDataset,
   DEFAULT_AI_CATEGORIES,
   DEFAULT_SCHEDULER_SETTINGS,
+  getActiveScope,
   getStorageAdapter,
   loadAiSettings,
   loadDataset,
@@ -43,6 +49,7 @@ import {
   restoreFullDatasetFromAccounts,
   saveAiTags,
   saveReviewChanges,
+  setActiveScope,
   updateWhitelist
 } from "../shared/storage";
 import { computeRolling24hQuota } from "../shared/anti-ban";
@@ -53,15 +60,17 @@ import {
   toCSV
 } from "../shared/utils";
 import {
+  computeFollowersAnalytics,
   DEFAULT_FILTERS,
   filterAndSortAccounts,
   type FilterCriteria,
-  SMART_PRESET_RULES,
+  getSmartRulesForScope,
+  isMutualForScope,
   type SmartPresetRule
 } from "../shared/smart-rules";
 import { runAiClassification } from "../shared/ai-classifier";
 import { TaskController } from "../shared/engines";
-import { buildDemoAccounts } from "../shared/demo-data";
+import { buildDemoAccounts, buildDemoFollowers } from "../shared/demo-data";
 import { AccountCard } from "./components/AccountCard";
 import { AiSettingsModal } from "./components/AiSettingsModal";
 
@@ -69,11 +78,17 @@ type WizardStep = 1 | 2 | 3;
 
 interface UndoSnapshot {
   label: string;
+  scope: ListScope;
   reviews: Array<{ account_id: string; review_status: ReviewStatus }>;
   whitelistRestore?: { ids: string[]; value: boolean };
 }
 
 export function DashboardApp() {
+  const [scope, setScopeState] = useState<ListScope>("following");
+  const scopeRef = useRef<ListScope>("following");
+  const [followingCountBadge, setFollowingCountBadge] = useState<number>(0);
+  const [followersCountBadge, setFollowersCountBadge] = useState<number>(0);
+
   const [dataset, setDataset] = useState<DatasetSnapshot>(() => createEmptyDataset());
   const [step, setStep] = useState<WizardStep>(1);
   const stepInitializedRef = useRef(false);
@@ -100,38 +115,77 @@ export function DashboardApp() {
   const aiCtrlRef = useRef<TaskController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const isFollowers = scope === "followers";
+  const actionLabel = isFollowers ? "移除粉丝" : "取消关注";
+  const listNoun = isFollowers ? "粉丝" : "关注";
+
   const showNotice = useCallback((msg: string) => {
     setToast(msg);
   }, []);
 
-  const reload = useCallback(async () => {
-    const [ds, aiCfg] = await Promise.all([loadDataset(), loadAiSettings()]);
+  const reload = useCallback(async (explicitScope?: ListScope) => {
+    const activeScope = explicitScope ?? (await getActiveScope());
+    scopeRef.current = activeScope;
+    setScopeState(activeScope);
+
+    const [dsFollowing, dsFollowers, aiCfg] = await Promise.all([
+      loadDataset("", "following"),
+      loadDataset("", "followers"),
+      loadAiSettings()
+    ]);
+
+    setFollowingCountBadge(dsFollowing.accounts.length);
+    setFollowersCountBadge(dsFollowers.accounts.length);
+
+    const ds = activeScope === "followers" ? dsFollowers : dsFollowing;
     setDataset(ds);
     setAvailableCategories(aiCfg.categories);
-    if (ds.source_user_id) {
-      const sched = await loadSchedulerSettings(ds.source_user_id);
+
+    const resolvedUid =
+      ds.source_user_id ||
+      dsFollowing.source_user_id ||
+      dsFollowers.source_user_id;
+    if (resolvedUid) {
+      const sched = await loadSchedulerSettings(resolvedUid);
       setDailyCap(sched.daily_cap);
       setIntervalSec(sched.interval_seconds);
     }
 
-    if (!stepInitializedRef.current && ds.accounts.length > 0) {
+    if (!stepInitializedRef.current) {
       stepInitializedRef.current = true;
-      const toRemove = ds.accounts.filter(
-        (a) => a.review_status === "remove" && !a.whitelisted
-      ).length;
-      setStep(toRemove > 0 ? 3 : 2);
+      if (ds.accounts.length === 0) {
+        setStep(1);
+      } else {
+        const toRemove = ds.accounts.filter(
+          (a) => a.review_status === "remove" && !a.whitelisted
+        ).length;
+        setStep(toRemove > 0 ? 3 : 2);
+      }
     }
   }, []);
 
   useEffect(() => {
     void reload();
     const unsub = getStorageAdapter().subscribe(() => {
-      void reload();
+      void reload(scopeRef.current);
     });
     return unsub;
   }, [reload]);
 
+  const handleSwitchScope = async (nextScope: ListScope) => {
+    if (nextScope === scopeRef.current) return;
+    await setActiveScope(nextScope);
+    scopeRef.current = nextScope;
+    setScopeState(nextScope);
+    setFilters(DEFAULT_FILTERS);
+    setPage(1);
+    setUndoStack(null);
+    stepInitializedRef.current = false;
+    await reload(nextScope);
+  };
+
   const accounts = dataset.accounts;
+  const activeRules = useMemo(() => getSmartRulesForScope(scope), [scope]);
 
   const stats = useMemo(() => {
     let mutuals = 0;
@@ -145,7 +199,7 @@ export function DashboardApp() {
     }
 
     for (const acc of accounts) {
-      if (acc.followed_by) {
+      if (isMutualForScope(acc, scope)) {
         mutuals += 1;
         if (!acc.whitelisted) unprotectedMutuals += 1;
       }
@@ -169,7 +223,12 @@ export function DashboardApp() {
       done,
       categories: Array.from(categoryCounts.entries())
     };
-  }, [accounts, availableCategories]);
+  }, [accounts, availableCategories, scope]);
+
+  const followerAnalytics = useMemo(
+    () => (isFollowers ? computeFollowersAnalytics(accounts) : null),
+    [accounts, isFollowers]
+  );
 
   const quota = useMemo(
     () => computeRolling24hQuota(accounts, dailyCap),
@@ -177,17 +236,17 @@ export function DashboardApp() {
   );
 
   const filtered = useMemo(
-    () => filterAndSortAccounts(accounts, deferredFilters),
-    [accounts, deferredFilters]
+    () => filterAndSortAccounts(accounts, deferredFilters, scope),
+    [accounts, deferredFilters, scope]
   );
 
   const ruleMatchCounts = useMemo(() => {
     const map: Record<string, number> = {};
-    for (const rule of SMART_PRESET_RULES) {
+    for (const rule of activeRules) {
       map[rule.id] = accounts.filter(rule.match).length;
     }
     return map;
-  }, [accounts]);
+  }, [accounts, activeRules]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -204,23 +263,25 @@ export function DashboardApp() {
   const handleReviewChange = useCallback(
     async (accountId: string, nextStatus: ReviewStatus) => {
       if (!dataset.source_user_id) return;
-      await saveReviewChanges(dataset.source_user_id, [
-        { account_id: accountId, review_status: nextStatus }
-      ]);
-      await rebuildUnfollowQueue(dataset.source_user_id);
-      await reload();
+      await saveReviewChanges(
+        dataset.source_user_id,
+        [{ account_id: accountId, review_status: nextStatus }],
+        { scope }
+      );
+      await rebuildUnfollowQueue(dataset.source_user_id, scope);
+      await reload(scope);
     },
-    [dataset.source_user_id, reload]
+    [dataset.source_user_id, reload, scope]
   );
 
   const handleToggleWhitelist = useCallback(
     async (accountId: string, nextWhitelisted: boolean) => {
       if (!dataset.source_user_id) return;
       await updateWhitelist(dataset.source_user_id, [accountId], nextWhitelisted);
-      showNotice(nextWhitelisted ? "已加入永久白名单保护。" : "已移出白名单。");
-      await reload();
+      showNotice(nextWhitelisted ? "已加入永久白名单保护（关注与粉丝模式同步生效）。" : "已移出白名单。");
+      await reload(scope);
     },
-    [dataset.source_user_id, reload, showNotice]
+    [dataset.source_user_id, reload, scope, showNotice]
   );
 
   const handleCategoryChange = useCallback(
@@ -236,9 +297,9 @@ export function DashboardApp() {
           tagged_at: nowIso()
         }
       ]);
-      await reload();
+      await reload(scope);
     },
-    [dataset.source_user_id, reload]
+    [dataset.source_user_id, reload, scope]
   );
 
   const applySmartRule = async (rule: SmartPresetRule) => {
@@ -252,6 +313,7 @@ export function DashboardApp() {
     if (rule.actionType === "add_whitelist") {
       setUndoStack({
         label: rule.title,
+        scope,
         reviews: matched.map((a) => ({
           account_id: a.account_id,
           review_status: a.review_status
@@ -267,12 +329,13 @@ export function DashboardApp() {
         true
       );
       showNotice(`已将 ${matched.length} 位互关好友加入永久白名单！`);
-      await reload();
+      await reload(scope);
       return;
     }
 
     setUndoStack({
       label: rule.title,
+      scope,
       reviews: matched.map((a) => ({
         account_id: a.account_id,
         review_status: a.review_status
@@ -280,11 +343,12 @@ export function DashboardApp() {
     });
     await saveReviewChanges(
       dataset.source_user_id,
-      matched.map((a) => ({ account_id: a.account_id, review_status: "remove" }))
+      matched.map((a) => ({ account_id: a.account_id, review_status: "remove" })),
+      { scope }
     );
-    const q = await rebuildUnfollowQueue(dataset.source_user_id);
-    showNotice(`已标记 ${matched.length} 人为取消关注（当前共 ${q.queued} 人）。`);
-    await reload();
+    const q = await rebuildUnfollowQueue(dataset.source_user_id, scope);
+    showNotice(`已标记 ${matched.length} 人为${actionLabel}（当前共 ${q.queued} 人）。`);
+    await reload(scope);
   };
 
   const handleBulkCurrentList = async (targetStatus: ReviewStatus) => {
@@ -299,8 +363,9 @@ export function DashboardApp() {
     setUndoStack({
       label:
         targetStatus === "remove"
-          ? `全部标记为取消关注 (${candidates.length}人)`
+          ? `全部标记为${actionLabel} (${candidates.length}人)`
           : `全部标记为保留 (${candidates.length}人)`,
+      scope,
       reviews: candidates.map((a) => ({
         account_id: a.account_id,
         review_status: a.review_status
@@ -308,15 +373,16 @@ export function DashboardApp() {
     });
     await saveReviewChanges(
       dataset.source_user_id,
-      candidates.map((a) => ({ account_id: a.account_id, review_status: targetStatus }))
+      candidates.map((a) => ({ account_id: a.account_id, review_status: targetStatus })),
+      { scope }
     );
-    await rebuildUnfollowQueue(dataset.source_user_id);
+    await rebuildUnfollowQueue(dataset.source_user_id, scope);
     showNotice(
       targetStatus === "remove"
-        ? `已将当前筛选的 ${candidates.length} 个账号全部标记为取消关注！`
+        ? `已将当前筛选的 ${candidates.length} 个账号全部标记为${actionLabel}！`
         : `已将当前筛选的 ${candidates.length} 个账号全部标记为保留。`
     );
-    await reload();
+    await reload(scope);
   };
 
   const handleUndo = async () => {
@@ -328,17 +394,20 @@ export function DashboardApp() {
         undoStack.whitelistRestore.value
       );
     }
-    await saveReviewChanges(dataset.source_user_id, undoStack.reviews);
-    await rebuildUnfollowQueue(dataset.source_user_id);
+    await saveReviewChanges(dataset.source_user_id, undoStack.reviews, {
+      scope: undoStack.scope
+    });
+    await rebuildUnfollowQueue(dataset.source_user_id, undoStack.scope);
     showNotice(`已撤销「${undoStack.label}」。`);
     setUndoStack(null);
-    await reload();
+    await reload(scope);
   };
 
-  // Jump to X AND automatically trigger immediate unfollow execution!
+  // Jump to X AND automatically trigger immediate unfollow / follower removal execution!
   const handleJumpAndAutoExecute = async () => {
     if (!dataset.source_user_id || stats.toRemove === 0) return;
-    await rebuildUnfollowQueue(dataset.source_user_id);
+    await setActiveScope(scope);
+    await rebuildUnfollowQueue(dataset.source_user_id, scope);
 
     const hasChromeRuntime =
       typeof chrome !== "undefined" && Boolean(chrome?.runtime?.sendMessage);
@@ -346,11 +415,16 @@ export function DashboardApp() {
     if (hasChromeRuntime) {
       await chrome.runtime.sendMessage({
         type: "XFC_LAUNCH_AND_RUN_UNFOLLOW",
-        sourceUserId: dataset.source_user_id
+        sourceUserId: dataset.source_user_id,
+        scope
       });
     } else {
-      await requestAutoStartUnfollow(dataset.source_user_id);
-      window.open("https://x.com/following", "_blank", "noopener,noreferrer");
+      await requestAutoStartUnfollow(dataset.source_user_id, scope);
+      window.open(
+        isFollowers ? "https://x.com/followers" : "https://x.com/following",
+        "_blank",
+        "noopener,noreferrer"
+      );
     }
   };
 
@@ -361,7 +435,7 @@ export function DashboardApp() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `x_follow_cleaner_pro_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `x_${scope}_cleaner_pro_${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
@@ -379,10 +453,10 @@ export function DashboardApp() {
         dataset.source_user_id || "10000001"
       );
       stepInitializedRef.current = true;
-      await restoreFullDatasetFromAccounts(sourceUserId, imported);
-      showNotice(`成功导入 ${imported.length} 个账号！`);
+      await restoreFullDatasetFromAccounts(sourceUserId, imported, scope);
+      showNotice(`成功导入 ${imported.length} 个${listNoun}账号！`);
       setStep(2);
-      await reload();
+      await reload(scope);
     } catch (err: any) {
       showNotice(`导入失败：${err?.message || String(err)}`);
     }
@@ -390,21 +464,33 @@ export function DashboardApp() {
 
   const handleLoadDemoData = async () => {
     stepInitializedRef.current = true;
-    const demoAccounts = buildDemoAccounts("88482026");
-    await restoreFullDatasetFromAccounts("88482026", demoAccounts);
-    showNotice("已载入 14 条高仿真演示账号，并自动完成 12 大领域分类！");
+    const demoAccounts = isFollowers
+      ? buildDemoFollowers("88482026")
+      : buildDemoAccounts("88482026");
+    await restoreFullDatasetFromAccounts("88482026", demoAccounts, scope);
+    showNotice(
+      isFollowers
+        ? `已载入 ${demoAccounts.length} 条仿真粉丝样本，自动生成粉丝健康度、僵尸粉占比与受众领域画像！`
+        : `已载入 ${demoAccounts.length} 条仿真关注样本，并自动完成 12 大领域分类！`
+    );
     setStep(2);
-    await reload();
+    await reload(scope);
   };
 
   const handleClearData = async () => {
     if (!dataset.source_user_id) return;
-    if (!window.confirm("确定清空当前浏览器内的本地关注缓存吗？不会影响你的 X 账号。")) return;
-    await clearActiveAccountData(dataset.source_user_id);
+    if (
+      !window.confirm(
+        `确定清空当前「${isFollowers ? "我的粉丝" : "我关注的人"}」本地缓存吗？不会影响你的 X 账号。`
+      )
+    ) {
+      return;
+    }
+    await clearActiveAccountData(dataset.source_user_id, scope);
     setUndoStack(null);
     setStep(1);
-    showNotice("本地缓存已清空。");
-    await reload();
+    showNotice(`当前${listNoun}缓存已清空。`);
+    await reload(scope);
   };
 
   const startAiTask = async (mode: "heuristic" | "llm", overwrite: boolean) => {
@@ -414,13 +500,14 @@ export function DashboardApp() {
     try {
       const count = await runAiClassification({
         sourceUserId: dataset.source_user_id,
+        scope,
         mode,
         overwriteExisting: overwrite,
         controller: ctrl,
         onProgress: setAiProgress
       });
-      showNotice(`已完成 ${count} 个账号的 AI 分类更新。`);
-      await reload();
+      showNotice(`已完成 ${count} 个${listNoun}账号的 AI 分类更新。`);
+      await reload(scope);
     } catch (err: any) {
       setAiProgress({ phase: "error", message: err?.message || String(err) });
     } finally {
@@ -429,8 +516,17 @@ export function DashboardApp() {
     }
   };
 
-  const protectRule = SMART_PRESET_RULES.find((r) => r.id === "protect_mutuals")!;
-  const removeRules = SMART_PRESET_RULES.filter((r) => r.actionType === "mark_remove");
+  const protectRule = activeRules.find((r) => r.actionType === "add_whitelist")!;
+  const removeRules = activeRules.filter((r) => r.actionType === "mark_remove");
+  const zombieFollowerRule = activeRules.find((r) => r.id === "zombie_bot_followers");
+
+  const xTargetUrl = isFollowers
+    ? dataset.source_screen_name
+      ? `https://x.com/${dataset.source_screen_name}/followers`
+      : "https://x.com/followers"
+    : dataset.source_screen_name
+      ? `https://x.com/${dataset.source_screen_name}/following`
+      : "https://x.com/following";
 
   const stepsMeta: Array<{
     num: WizardStep;
@@ -440,20 +536,24 @@ export function DashboardApp() {
   }> = [
     {
       num: 1,
-      title: "第一步：获取关注名单",
-      subtitle: stats.total > 0 ? `已同步 ${stats.total} 人` : "去 X 采集或导入",
+      title: isFollowers ? "第一步：获取粉丝名单" : "第一步：获取关注名单",
+      subtitle: stats.total > 0 ? `已同步 ${stats.total} 人` : `去 X 采集${listNoun}或导入`,
       done: stats.total > 0
     },
     {
       num: 2,
-      title: "第二步：按分类挑选账号",
+      title: isFollowers ? "第二步：粉丝画像分析 & 挑选" : "第二步：按分类挑选账号",
       subtitle:
-        stats.toRemove > 0 ? `已标记 ${stats.toRemove} 人取消关注` : "12 大领域分类筛选",
+        stats.toRemove > 0
+          ? `已标记 ${stats.toRemove} 人${actionLabel}`
+          : isFollowers
+            ? "画像分析与僵尸粉识别"
+            : "12 大领域分类筛选",
       done: stats.toRemove > 0
     },
     {
       num: 3,
-      title: "第三步：自动执行取消关注",
+      title: isFollowers ? "第三步：自动执行移除粉丝" : "第三步：自动执行取消关注",
       subtitle: `间隔 ~${intervalSec} 秒 · 跳转即自动开跑`,
       done: stats.done > 0 && stats.toRemove === 0
     }
@@ -461,17 +561,70 @@ export function DashboardApp() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Minimalist Top Bar */}
+      {/* Top Header */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-slate-900 text-white font-black flex items-center justify-center text-sm">
               X
             </div>
             <div>
               <h1 className="text-sm font-bold">X Follow Cleaner Pro</h1>
-              <p className="text-[11px] text-slate-500">三步极简关注清理向导</p>
+              <p className="text-[11px] text-slate-500">
+                关注清理 & 粉丝画像移除向导
+              </p>
             </div>
+          </div>
+
+          {/* Dual-Mode Segmented Switcher */}
+          <div className="inline-flex rounded-2xl bg-slate-100 p-1 border border-slate-200">
+            <button
+              type="button"
+              onClick={() => void handleSwitchScope("following")}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                !isFollowers
+                  ? "bg-slate-900 text-white shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <UserCheck className="w-3.5 h-3.5" />
+              <span>管理我关注的人</span>
+              {followingCountBadge > 0 ? (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+                    !isFollowers
+                      ? "bg-white/20 text-white"
+                      : "bg-slate-200 text-slate-600"
+                  }`}
+                >
+                  {followingCountBadge}
+                </span>
+              ) : null}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleSwitchScope("followers")}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                isFollowers
+                  ? "bg-indigo-600 text-white shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" />
+              <span>分析与清理粉丝</span>
+              {followersCountBadge > 0 ? (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+                    isFollowers
+                      ? "bg-white/20 text-white"
+                      : "bg-slate-200 text-slate-600"
+                  }`}
+                >
+                  {followersCountBadge}
+                </span>
+              ) : null}
+            </button>
           </div>
 
           <div className="flex items-center gap-2">
@@ -524,7 +677,9 @@ export function DashboardApp() {
                 onClick={() => setStep(item.num)}
                 className={`text-left rounded-2xl border p-4 transition cursor-pointer ${
                   active
-                    ? "bg-slate-900 text-white border-slate-900 shadow-md"
+                    ? isFollowers
+                      ? "bg-indigo-950 text-white border-indigo-900 shadow-md"
+                      : "bg-slate-900 text-white border-slate-900 shadow-md"
                     : item.done
                       ? "bg-white text-slate-900 border-emerald-200 hover:border-emerald-300"
                       : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
@@ -569,29 +724,46 @@ export function DashboardApp() {
           </div>
         ) : null}
 
-        {/* ==================== STEP 1: COLLECT FOLLOWING ==================== */}
+        {/* ==================== STEP 1: COLLECT LIST ==================== */}
         {step === 1 ? (
           <section className="rounded-3xl bg-white border border-slate-200 p-8 sm:p-10 text-center space-y-6 shadow-xs">
             {stats.total === 0 ? (
               <>
-                <div className="w-14 h-14 rounded-2xl bg-slate-900 text-white font-black text-xl flex items-center justify-center mx-auto">
+                <div
+                  className={`w-14 h-14 rounded-2xl text-white font-black text-xl flex items-center justify-center mx-auto ${
+                    isFollowers ? "bg-indigo-600" : "bg-slate-900"
+                  }`}
+                >
                   1
                 </div>
                 <div className="space-y-2 max-w-lg mx-auto">
-                  <h2 className="text-xl font-bold">第一步：获取你的 X 关注列表</h2>
+                  <h2 className="text-xl font-bold">
+                    {isFollowers
+                      ? "第一步：采集你的 X 粉丝名单并分析受众画像"
+                      : "第一步：获取你的 X 关注列表"}
+                  </h2>
                   <p className="text-sm text-slate-500 leading-relaxed">
-                    不需要复制任何代码。点击下方按钮打开你的 X「正在关注」页面，点击右下角悬浮向导即可自动滚动收集全部关注人，并自动按简介归入 Web3、编程、创作者、投资、金融、八卦等 12 大分类。
+                    {isFollowers
+                      ? "不需要复制任何代码。点击下方按钮打开你的 X「粉丝 (Followers)」页面，点击右下角悬浮向导即可断点续采粉丝名单，自动分析粉丝健康度、受众领域分布、识别僵尸假粉与营销号并支持一键移除。"
+                      : "不需要复制任何代码。点击下方按钮打开你的 X「正在关注 (Following)」页面，点击右下角悬浮向导即可断点续采全部关注人，并自动按简介归入 Web3、编程、创作者、投资、金融、八卦等 12 大分类。"}
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
                   <a
-                    href="https://x.com/following"
+                    href={xTargetUrl}
+                    onClick={() => void setActiveScope(scope)}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold shadow-sm transition"
+                    className={`inline-flex items-center gap-2 px-6 py-3 rounded-2xl text-white text-sm font-bold shadow-sm transition ${
+                      isFollowers
+                        ? "bg-indigo-600 hover:bg-indigo-700"
+                        : "bg-slate-900 hover:bg-slate-800"
+                    }`}
                   >
-                    <span>打开 X 关注列表页采集</span>
+                    <span>
+                      {isFollowers ? "打开 X 粉丝列表页采集" : "打开 X 关注列表页采集"}
+                    </span>
                     <ExternalLink className="w-4 h-4" />
                   </a>
 
@@ -601,7 +773,9 @@ export function DashboardApp() {
                     className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-sm font-semibold cursor-pointer"
                   >
                     <Play className="w-4 h-4" />
-                    <span>先用演示数据体验流程</span>
+                    <span>
+                      {isFollowers ? "用仿真粉丝数据体验画像分析" : "先用演示数据体验流程"}
+                    </span>
                   </button>
                 </div>
               </>
@@ -612,10 +786,13 @@ export function DashboardApp() {
                 </div>
                 <div className="space-y-2 max-w-lg mx-auto">
                   <h2 className="text-xl font-bold">
-                    已同步 {stats.total.toLocaleString("zh-CN")} 位关注账号
+                    已同步 {stats.total.toLocaleString("zh-CN")} 位{listNoun}账号
                   </h2>
                   <p className="text-sm text-slate-500">
-                    其中互相关注好友 <strong className="text-emerald-700">{stats.mutuals} 人</strong>，所有账号已自动完成 12 大领域分类。
+                    其中互相关注好友 <strong className="text-emerald-700">{stats.mutuals} 人</strong>
+                    {isFollowers && followerAnalytics
+                      ? ` · 粉丝健康度 ${followerAnalytics.healthyScore} 分 · 疑似僵尸粉 ${followerAnalytics.suspectedBotCount} 人`
+                      : "，所有账号已自动完成 12 大领域分类。"}
                   </p>
                 </div>
 
@@ -623,18 +800,27 @@ export function DashboardApp() {
                   <button
                     type="button"
                     onClick={() => setStep(2)}
-                    className="inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold shadow-sm transition cursor-pointer"
+                    className={`inline-flex items-center gap-2 px-6 py-3 rounded-2xl text-white text-sm font-bold shadow-sm transition cursor-pointer ${
+                      isFollowers
+                        ? "bg-indigo-600 hover:bg-indigo-700"
+                        : "bg-slate-900 hover:bg-slate-800"
+                    }`}
                   >
-                    <span>进入第二步：按分类挑选要取消关注的账号</span>
+                    <span>
+                      {isFollowers
+                        ? "进入第二步：查看粉丝画像分析 & 挑选移除粉丝"
+                        : "进入第二步：按分类挑选要取消关注的账号"}
+                    </span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
                   <a
-                    href="https://x.com/following"
+                    href={xTargetUrl}
+                    onClick={() => void setActiveScope(scope)}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1.5 px-4 py-3 rounded-2xl border border-slate-200 hover:bg-slate-50 text-slate-600 text-xs font-semibold"
                   >
-                    <span>去 X 继续补充采集</span>
+                    <span>去 X 继续断点补充采集</span>
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 </div>
@@ -643,16 +829,155 @@ export function DashboardApp() {
           </section>
         ) : null}
 
-        {/* ==================== STEP 2: SIMPLE FILTER & SELECT ==================== */}
+        {/* ==================== STEP 2: ANALYZE, FILTER & SELECT ==================== */}
         {step === 2 ? (
           <section className="space-y-4 pb-20">
+            {/* Followers Quality & Audience Persona Analytics Card */}
+            {isFollowers && followerAnalytics && followerAnalytics.total > 0 ? (
+              <div className="rounded-2xl bg-white border border-indigo-200/80 p-5 space-y-4 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <div className="w-8 h-8 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600">
+                      <BarChart3 className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        粉丝质量与受众画像分析
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        基于已同步的 {followerAnalytics.total} 位粉丝实时统计，点击下方领域条可直接筛选对应受众
+                      </p>
+                    </div>
+                  </div>
+
+                  {followerAnalytics.suspectedBotCount > 0 && zombieFollowerRule ? (
+                    <button
+                      type="button"
+                      onClick={() => void applySmartRule(zombieFollowerRule)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold cursor-pointer shadow-xs"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      <span>
+                        一键标记清理疑似僵尸粉 ({ruleMatchCounts[zombieFollowerRule.id] || 0})
+                      </span>
+                    </button>
+                  ) : null}
+                </div>
+
+                {/* 4 Metric Tiles */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3">
+                    <div className="text-[11px] text-slate-500 font-medium">粉丝健康度评分</div>
+                    <div
+                      className={`text-xl font-black mt-0.5 ${
+                        followerAnalytics.healthyScore >= 80
+                          ? "text-emerald-600"
+                          : followerAnalytics.healthyScore >= 60
+                            ? "text-amber-600"
+                            : "text-rose-600"
+                      }`}
+                    >
+                      {followerAnalytics.healthyScore}{" "}
+                      <span className="text-xs font-normal text-slate-500">/ 100 分</span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      总计已分析 {followerAnalytics.total} 人
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-emerald-50/60 border border-emerald-200/70 p-3">
+                    <div className="text-[11px] text-emerald-800 font-medium">互相关注率</div>
+                    <div className="text-xl font-black text-emerald-700 mt-0.5">
+                      {followerAnalytics.mutualRate}%
+                    </div>
+                    <div className="text-[11px] text-emerald-700/80 mt-0.5">
+                      已回关好友 {followerAnalytics.mutualCount} 人
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-orange-50/70 border border-orange-200/80 p-3">
+                    <div className="text-[11px] text-orange-900 font-medium">疑似僵尸 / 空壳粉</div>
+                    <div className="text-xl font-black text-orange-600 mt-0.5">
+                      {followerAnalytics.suspectedBotCount}{" "}
+                      <span className="text-xs font-semibold">
+                        ({followerAnalytics.suspectedBotRate}%)
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-orange-800/80 mt-0.5">
+                      0 推文空号共 {followerAnalytics.zeroTweetCount} 人
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-sky-50/70 border border-sky-200/80 p-3">
+                    <div className="text-[11px] text-sky-900 font-medium">蓝标认证 / 万粉大V</div>
+                    <div className="text-xl font-black text-sky-700 mt-0.5">
+                      {followerAnalytics.verifiedOrKolCount}{" "}
+                      <span className="text-xs font-normal">人</span>
+                    </div>
+                    <div className="text-[11px] text-sky-800/80 mt-0.5">
+                      高影响力真实粉丝
+                    </div>
+                  </div>
+                </div>
+
+                {/* Top 6 Audience Domain Distribution Bars */}
+                {followerAnalytics.topCategories.length > 0 ? (
+                  <div className="pt-2 border-t border-slate-100 space-y-2">
+                    <div className="text-xs font-semibold text-slate-600">
+                      粉丝受众领域分布（点击任意领域可筛选查看）：
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
+                      {followerAnalytics.topCategories.map((item) => {
+                        const active = filters.aiCategory === item.category;
+                        return (
+                          <button
+                            key={item.category}
+                            type="button"
+                            onClick={() => {
+                              setFilters((p) => ({
+                                ...p,
+                                aiCategory: active ? "all" : item.category
+                              }));
+                              setPage(1);
+                            }}
+                            className={`text-left rounded-xl border p-2.5 transition cursor-pointer ${
+                              active
+                                ? "border-indigo-500 bg-indigo-50/70"
+                                : "border-slate-200 bg-slate-50/50 hover:bg-slate-50"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between text-xs font-semibold text-slate-800">
+                              <span className="truncate">{item.category}</span>
+                              <span className="text-indigo-600 shrink-0 ml-2">
+                                {item.percent}% ({item.count})
+                              </span>
+                            </div>
+                            <div className="mt-1.5 h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-indigo-500 transition-all"
+                                style={{ width: `${Math.max(4, item.percent)}%` }}
+                              />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
             {/* Mutual Friend Protection Banner */}
             {stats.unprotectedMutuals > 0 ? (
               <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 text-xs sm:text-sm text-emerald-950">
                   <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0" />
                   <span>
-                    防误删建议：你有 <strong>{stats.unprotectedMutuals} 位互相关注的好友</strong> 尚未锁定保护，建议先一键加入永久白名单。
+                    防误删建议：你有{" "}
+                    <strong>
+                      {stats.unprotectedMutuals} 位互相关注的{isFollowers ? "好友粉丝" : "好友"}
+                    </strong>{" "}
+                    尚未锁定保护，建议先一键加入永久白名单。
                   </span>
                 </div>
                 <button
@@ -667,7 +992,7 @@ export function DashboardApp() {
               <div className="rounded-xl bg-emerald-50/60 border border-emerald-200/80 px-4 py-2 text-xs text-emerald-800 flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-emerald-600" />
                 <span>
-                  已永久白名单锁定保护 {stats.whitelisted} 位账号，后续任何全选或批量取消关注均不会误伤。
+                  已永久白名单锁定保护 {stats.whitelisted} 位账号，后续任何全选或批量{actionLabel}均不会误伤。
                 </span>
               </div>
             ) : null}
@@ -676,9 +1001,13 @@ export function DashboardApp() {
             <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4 shadow-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-base font-bold">第二步：按分类或智能条件挑选账号</h2>
+                  <h2 className="text-base font-bold">
+                    {isFollowers
+                      ? "第二步：按领域或异常特征挑选要移除的粉丝"
+                      : "第二步：按分类或智能条件挑选账号"}
+                  </h2>
                   <p className="text-xs text-slate-500">
-                    点选下方「领域分类胶囊」或「快捷智能挑选」，可一键将筛选出的账号标记为取消关注。
+                    点选下方「快捷挑选」或「领域分类胶囊」，可一键将筛选出的账号标记为{actionLabel}。
                   </p>
                 </div>
                 {undoStack ? (
@@ -784,7 +1113,7 @@ export function DashboardApp() {
                         : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
                     }`}
                   >
-                    仅看对方未回关
+                    {isFollowers ? "仅看未回关的纯粉丝" : "仅看对方未回关"}
                   </button>
 
                   <button
@@ -869,9 +1198,9 @@ export function DashboardApp() {
                     >
                       <option value="all">全部</option>
                       <option value="undecided">未标记</option>
-                      <option value="remove">已标记取消关注</option>
+                      <option value="remove">已标记{actionLabel}</option>
                       <option value="keep">保留</option>
-                      <option value="done">已取关完成</option>
+                      <option value="done">已处理完成</option>
                     </select>
                   </label>
                   <label className="space-y-1">
@@ -936,7 +1265,7 @@ export function DashboardApp() {
                     onClick={() => handleBulkCurrentList("remove")}
                     className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold shadow-xs cursor-pointer"
                   >
-                    全部标记为取消关注
+                    全部标记为{actionLabel}
                   </button>
                 </div>
               ) : null}
@@ -948,6 +1277,7 @@ export function DashboardApp() {
                 <AccountCard
                   key={acc.account_id}
                   account={acc}
+                  scope={scope}
                   availableCategories={availableCategories}
                   onReviewChange={handleReviewChange}
                   onToggleWhitelist={handleToggleWhitelist}
@@ -991,7 +1321,8 @@ export function DashboardApp() {
             {/* Floating Bottom Wizard Action Bar */}
             <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-20 w-[min(92vw,760px)] rounded-2xl bg-slate-900 text-white px-5 py-3.5 shadow-2xl flex flex-wrap items-center justify-between gap-3">
               <div className="text-xs sm:text-sm">
-                已标记 <strong className="text-rose-400 text-base">{stats.toRemove}</strong> 人取消关注
+                已标记 <strong className="text-rose-400 text-base">{stats.toRemove}</strong> 人
+                {actionLabel}
                 <span className="text-slate-400 ml-2">（白名单保护 {stats.whitelisted} 人）</span>
               </div>
               <div className="flex items-center gap-2">
@@ -1002,10 +1333,14 @@ export function DashboardApp() {
                     className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-rose-500 hover:bg-rose-400 text-white text-xs sm:text-sm font-bold cursor-pointer shadow-sm"
                   >
                     <Rocket className="w-4 h-4" />
-                    <span>前往 X 自动开始取消关注 ({stats.toRemove}人)</span>
+                    <span>
+                      前往 X 自动开始{actionLabel} ({stats.toRemove}人)
+                    </span>
                   </button>
                 ) : (
-                  <span className="text-xs text-slate-400">请先在上方标记要取消关注的账号</span>
+                  <span className="text-xs text-slate-400">
+                    请先在上方标记要{actionLabel}的账号
+                  </span>
                 )}
               </div>
             </div>
@@ -1019,15 +1354,24 @@ export function DashboardApp() {
               <span className="text-xs font-bold text-emerald-600 uppercase tracking-wider">
                 STEP 3 · 跳转即自动开始执行
               </span>
-              <h2 className="text-lg sm:text-xl font-bold">第三步：自动分批取消关注</h2>
+              <h2 className="text-lg sm:text-xl font-bold">
+                第三步：自动分批{actionLabel}
+              </h2>
               <p className="text-xs sm:text-sm text-slate-500">
-                点击下方红色主按钮后，将自动切到 X 页面、自动展开向导并<strong>立即开始自动取消关注</strong>（无需再手动点第二次），每人间隔约 {intervalSec} 秒。
+                点击下方红色主按钮后，将自动切到 X 页面、自动展开向导并
+                <strong>立即开始自动{actionLabel}</strong>
+                （无需再手动点第二次），每人间隔约 {intervalSec} 秒。
+                {isFollowers
+                  ? " 移除粉丝不会向对方发送任何通知。"
+                  : ""}
               </p>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="rounded-2xl bg-rose-50/70 border border-rose-200 p-4">
-                <div className="text-xs font-semibold text-rose-800">已标记取消关注</div>
+                <div className="text-xs font-semibold text-rose-800">
+                  已标记{actionLabel}
+                </div>
                 <div className="text-2xl font-black text-rose-600 mt-1">
                   {stats.toRemove} <span className="text-sm font-normal">人</span>
                 </div>
@@ -1035,7 +1379,8 @@ export function DashboardApp() {
               <div className="rounded-2xl bg-emerald-50/70 border border-emerald-200 p-4">
                 <div className="text-xs font-semibold text-emerald-800">24h 防封安全额度</div>
                 <div className="text-2xl font-black text-emerald-700 mt-1">
-                  已用 {quota.usedLast24h} <span className="text-sm font-normal">/ {dailyCap} 人</span>
+                  已用 {quota.usedLast24h}{" "}
+                  <span className="text-sm font-normal">/ {dailyCap} 人</span>
                 </div>
               </div>
               <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4">
@@ -1049,7 +1394,7 @@ export function DashboardApp() {
             {removeQueuePreview.length > 0 ? (
               <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 space-y-2">
                 <div className="text-xs font-bold text-slate-700">
-                  即将取消关注名单预览（前 {Math.min(15, removeQueuePreview.length)} 位）：
+                  即将{actionLabel}名单预览（前 {Math.min(15, removeQueuePreview.length)} 位）：
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {removeQueuePreview.slice(0, 15).map((acc) => (
@@ -1069,7 +1414,7 @@ export function DashboardApp() {
               </div>
             ) : (
               <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-900">
-                当前还没有标记要取消关注的账号，请先返回「第二步」勾选。
+                当前还没有标记要{actionLabel}的账号，请先返回「第二步」勾选。
               </div>
             )}
 
@@ -1103,7 +1448,7 @@ export function DashboardApp() {
                   <span>
                     {quota.exhausted
                       ? "今日 24h 安全额度已满"
-                      : "前往 X 并自动开始取消关注"}
+                      : `前往 X 并自动开始${actionLabel}`}
                   </span>
                 </button>
               </div>
@@ -1122,7 +1467,7 @@ export function DashboardApp() {
               className="inline-flex items-center gap-1 text-slate-400 hover:text-rose-600 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>重置本地缓存</span>
+              <span>清空当前{listNoun}缓存</span>
             </button>
           ) : null}
         </div>

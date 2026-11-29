@@ -4,6 +4,7 @@ import type {
   BaseAccountRecord,
   DatasetSnapshot,
   FollowingCaptureTemplate,
+  ListScope,
   LogEntry,
   MergedAccount,
   ProbeRecord,
@@ -159,17 +160,34 @@ export function getStorageAdapter(): RawKVAdapter {
 
 export const STORAGE_KEYS = {
   ACTIVE_SOURCE: "xfc:active-source:v1",
+  ACTIVE_SCOPE: "xfc:active-scope:v1",
   SETTINGS: "xfc:settings:v4",
   AUTO_START_TRIGGER: "xfc:auto-start-trigger:v1",
   AI_SETTINGS: "xfc:ai-settings:v1",
   baseDataset: (uid: string) => `xfc:accounts:v4:${uid}`,
+  baseDatasetByScope: (uid: string, scope: ListScope = "following") =>
+    scope === "followers" ? `xfc:followers-accounts:v1:${uid}` : `xfc:accounts:v4:${uid}`,
   probeStore: (uid: string) => `xfc:probe:v1:${uid}`,
   reviewStore: (uid: string) => `xfc:reviews:v1:${uid}`,
+  reviewStoreByScope: (uid: string, scope: ListScope = "following") =>
+    scope === "followers" ? `xfc:followers-reviews:v1:${uid}` : `xfc:reviews:v1:${uid}`,
   whitelistStore: (uid: string) => `xfc:whitelist:v1:${uid}`,
   aiTagStore: (uid: string) => `xfc:ai-tags:v1:${uid}`,
   historyStore: (uid: string) => `xfc:unfollow-history:v1:${uid}`,
+  historyStoreByScope: (uid: string, scope: ListScope = "following") =>
+    scope === "followers"
+      ? `xfc:followers-history:v1:${uid}`
+      : `xfc:unfollow-history:v1:${uid}`,
   queueStore: (uid: string) => `xfc:unfollow-queue:v1:${uid}`,
+  queueStoreByScope: (uid: string, scope: ListScope = "following") =>
+    scope === "followers"
+      ? `xfc:followers-queue:v1:${uid}`
+      : `xfc:unfollow-queue:v1:${uid}`,
   batchStore: (uid: string) => `xfc:unfollow-batch:v1:${uid}`,
+  batchStoreByScope: (uid: string, scope: ListScope = "following") =>
+    scope === "followers"
+      ? `xfc:followers-batch:v1:${uid}`
+      : `xfc:unfollow-batch:v1:${uid}`,
   unfollowTemplate: (uid: string) => `xfc:unfollow-template:v1:${uid}`,
   logs: (uid: string) => `xfc:logs:v1:${uid}`,
   taskLease: (uid: string, task: string) => `xfc:task-lease:v1:${uid}:${task}`
@@ -233,6 +251,17 @@ export async function setActiveSourceId(sourceUserId: string): Promise<string> {
   return clean;
 }
 
+export async function getActiveScope(): Promise<ListScope> {
+  const val = await activeAdapter.get<string>(STORAGE_KEYS.ACTIVE_SCOPE, "following");
+  return val === "followers" ? "followers" : "following";
+}
+
+export async function setActiveScope(scope: ListScope): Promise<ListScope> {
+  const clean: ListScope = scope === "followers" ? "followers" : "following";
+  await activeAdapter.set(STORAGE_KEYS.ACTIVE_SCOPE, clean);
+  return clean;
+}
+
 export function createEmptyDataset(sourceUserId = ""): DatasetSnapshot {
   return {
     schema_version: "x-follow-cleaner-pro-v4",
@@ -252,14 +281,13 @@ export async function saveCapturedFollowingTemplate(
 ): Promise<void> {
   const uid = String(template.source_user_id || "").trim();
   if (!isNumericId(uid)) return;
+  const scope: ListScope = template.scope === "followers" ? "followers" : "following";
   const currentActive = await getActiveSourceId();
   if (!currentActive) {
     await setActiveSourceId(uid);
   }
-  const existing = await activeAdapter.get<BaseStoreEnvelope | null>(
-    STORAGE_KEYS.baseDataset(uid),
-    null
-  );
+  const key = STORAGE_KEYS.baseDatasetByScope(uid, scope);
+  const existing = await activeAdapter.get<BaseStoreEnvelope | null>(key, null);
   const next: BaseStoreEnvelope = existing
     ? {
         ...existing,
@@ -276,13 +304,14 @@ export async function saveCapturedFollowingTemplate(
         captured_template: template,
         accounts: []
       };
-  await activeAdapter.set(STORAGE_KEYS.baseDataset(uid), next);
+  await activeAdapter.set(key, next);
 }
 
 export async function upsertBaseAccounts(
   sourceUserId: string,
   incoming: BaseAccountRecord[],
   meta: {
+    scope?: ListScope;
     completed_following?: boolean;
     following_cursor?: string;
     following_page?: number;
@@ -292,11 +321,15 @@ export async function upsertBaseAccounts(
   } = {}
 ): Promise<BaseStoreEnvelope & { newly_added_count: number }> {
   if (!isNumericId(sourceUserId)) {
-    throw new Error("缺少有效的 source_user_id，无法保存关注列表。");
+    throw new Error("缺少有效的 source_user_id，无法保存名单数据。");
   }
+  const scope: ListScope =
+    meta.scope ||
+    (meta.captured_template?.scope === "followers" ? "followers" : "following");
   await setActiveSourceId(sourceUserId);
+  const datasetKey = STORAGE_KEYS.baseDatasetByScope(sourceUserId, scope);
   const existing = await activeAdapter.get<BaseStoreEnvelope | null>(
-    STORAGE_KEYS.baseDataset(sourceUserId),
+    datasetKey,
     null
   );
   const map = new Map<string, BaseAccountRecord>(
@@ -366,7 +399,7 @@ export async function upsertBaseAccounts(
     accounts: Array.from(map.values())
   };
 
-  await activeAdapter.set(STORAGE_KEYS.baseDataset(sourceUserId), next);
+  await activeAdapter.set(datasetKey, next);
 
   if (zeroTweetProbes.length > 0) {
     await saveProbeResults(sourceUserId, zeroTweetProbes);
@@ -393,15 +426,16 @@ export async function upsertBaseAccounts(
   return { ...next, newly_added_count: newlyAddedCount };
 }
 
-export async function resetFollowingProgress(sourceUserId = ""): Promise<void> {
+export async function resetFollowingProgress(
+  sourceUserId = "",
+  scope: ListScope = "following"
+): Promise<void> {
   const uid = String(sourceUserId || (await getActiveSourceId())).trim();
   if (!isNumericId(uid)) return;
-  const existing = await activeAdapter.get<BaseStoreEnvelope | null>(
-    STORAGE_KEYS.baseDataset(uid),
-    null
-  );
+  const key = STORAGE_KEYS.baseDatasetByScope(uid, scope);
+  const existing = await activeAdapter.get<BaseStoreEnvelope | null>(key, null);
   if (!existing) return;
-  await activeAdapter.set(STORAGE_KEYS.baseDataset(uid), {
+  await activeAdapter.set(key, {
     ...existing,
     completed_following: false,
     following_cursor: "",
@@ -458,11 +492,12 @@ export async function saveProbeResults(
 export async function saveReviewChanges(
   sourceUserId: string,
   changes: Array<{ account_id: string; review_status: ReviewStatus }>,
-  options: { replace?: boolean } = {}
+  options: { replace?: boolean; scope?: ListScope } = {}
 ): Promise<void> {
   if (!isNumericId(sourceUserId)) throw new Error("没有活动账号，无法保存审核标记。");
   const whitelist = await loadWhitelistSet(sourceUserId);
-  const key = STORAGE_KEYS.reviewStore(sourceUserId);
+  const scope: ListScope = options.scope === "followers" ? "followers" : "following";
+  const key = STORAGE_KEYS.reviewStoreByScope(sourceUserId, scope);
   const current = options.replace
     ? { updated_at: "", values: {} }
     : await activeAdapter.get<MapEnvelope<ReviewStatus>>(key, {
@@ -517,8 +552,14 @@ export async function updateWhitelist(
 
   await activeAdapter.set(STORAGE_KEYS.whitelistStore(sourceUserId), Array.from(set));
   if (protectedChanges.length > 0) {
-    await saveReviewChanges(sourceUserId, protectedChanges);
-    await rebuildUnfollowQueue(sourceUserId);
+    await Promise.all([
+      saveReviewChanges(sourceUserId, protectedChanges, { scope: "following" }),
+      saveReviewChanges(sourceUserId, protectedChanges, { scope: "followers" })
+    ]);
+    await Promise.all([
+      rebuildUnfollowQueue(sourceUserId, "following"),
+      rebuildUnfollowQueue(sourceUserId, "followers")
+    ]);
   }
   return set;
 }
@@ -554,10 +595,11 @@ export async function saveAiTags(
 export async function saveUnfollowHistory(
   sourceUserId: string,
   items: Array<{ account_id: string } & Partial<UnfollowHistoryRecord>>,
-  options: { replace?: boolean } = {}
+  options: { replace?: boolean; scope?: ListScope } = {}
 ): Promise<void> {
   if (!isNumericId(sourceUserId)) return;
-  const key = STORAGE_KEYS.historyStore(sourceUserId);
+  const scope: ListScope = options.scope === "followers" ? "followers" : "following";
+  const key = STORAGE_KEYS.historyStoreByScope(sourceUserId, scope);
   const current = options.replace
     ? { updated_at: "", values: {} }
     : await activeAdapter.get<MapEnvelope<UnfollowHistoryRecord>>(key, {
@@ -581,14 +623,17 @@ export async function saveUnfollowHistory(
   await activeAdapter.set(key, { updated_at: nowIso(), values });
 }
 
-export async function loadDataset(sourceUserId = ""): Promise<DatasetSnapshot> {
+export async function loadDataset(
+  sourceUserId = "",
+  scope: ListScope = "following"
+): Promise<DatasetSnapshot> {
   const resolvedSource = String(sourceUserId || (await getActiveSourceId())).trim();
   if (!isNumericId(resolvedSource)) return createEmptyDataset(resolvedSource);
 
   const [base, probeEnv, reviewEnv, whitelistArr, aiEnv, historyEnv] =
     await Promise.all([
       activeAdapter.get<BaseStoreEnvelope | null>(
-        STORAGE_KEYS.baseDataset(resolvedSource),
+        STORAGE_KEYS.baseDatasetByScope(resolvedSource, scope),
         null
       ),
       activeAdapter.get<MapEnvelope<ProbeRecord>>(
@@ -596,7 +641,7 @@ export async function loadDataset(sourceUserId = ""): Promise<DatasetSnapshot> {
         { updated_at: "", values: {}, task: null }
       ),
       activeAdapter.get<MapEnvelope<ReviewStatus>>(
-        STORAGE_KEYS.reviewStore(resolvedSource),
+        STORAGE_KEYS.reviewStoreByScope(resolvedSource, scope),
         { updated_at: "", values: {} }
       ),
       activeAdapter.get<string[]>(STORAGE_KEYS.whitelistStore(resolvedSource), []),
@@ -605,7 +650,7 @@ export async function loadDataset(sourceUserId = ""): Promise<DatasetSnapshot> {
         { updated_at: "", values: {} }
       ),
       activeAdapter.get<MapEnvelope<UnfollowHistoryRecord>>(
-        STORAGE_KEYS.historyStore(resolvedSource),
+        STORAGE_KEYS.historyStoreByScope(resolvedSource, scope),
         { updated_at: "", values: {} }
       )
     ]);
@@ -700,7 +745,8 @@ export async function loadDataset(sourceUserId = ""): Promise<DatasetSnapshot> {
 
 export async function restoreFullDatasetFromAccounts(
   sourceUserId: string,
-  accounts: MergedAccount[]
+  accounts: MergedAccount[],
+  scope: ListScope = "following"
 ): Promise<DatasetSnapshot> {
   if (!isNumericId(sourceUserId)) {
     throw new Error("缺少有效的 source_user_id，无法导入恢复数据集。");
@@ -715,6 +761,7 @@ export async function restoreFullDatasetFromAccounts(
     avatar_url: a.avatar_url || "",
     bio: a.bio || "",
     followed_by: Boolean(a.followed_by),
+    following: Boolean(a.following),
     is_blue_verified: Boolean(a.is_blue_verified),
     verified_type: a.verified_type || "",
     followers_count: a.followers_count,
@@ -725,7 +772,7 @@ export async function restoreFullDatasetFromAccounts(
     default_profile_image: Boolean(a.default_profile_image)
   }));
 
-  await activeAdapter.set(STORAGE_KEYS.baseDataset(sourceUserId), {
+  await activeAdapter.set(STORAGE_KEYS.baseDatasetByScope(sourceUserId, scope), {
     schema_version: "x-follow-cleaner-pro-v4",
     source_user_id: sourceUserId,
     updated_at: nowIso(),
@@ -736,8 +783,13 @@ export async function restoreFullDatasetFromAccounts(
     accounts: baseAccounts
   } satisfies BaseStoreEnvelope);
 
+  const existingWhitelist = await loadWhitelistSet(sourceUserId);
   const whitelistIds = accounts.filter((a) => a.whitelisted).map((a) => a.account_id);
-  await activeAdapter.set(STORAGE_KEYS.whitelistStore(sourceUserId), whitelistIds);
+  for (const id of whitelistIds) existingWhitelist.add(String(id));
+  await activeAdapter.set(
+    STORAGE_KEYS.whitelistStore(sourceUserId),
+    Array.from(existingWhitelist)
+  );
 
   await saveProbeResults(
     sourceUserId,
@@ -753,7 +805,7 @@ export async function restoreFullDatasetFromAccounts(
         fetched_at: a.fetched_at
       })),
     null,
-    { replace: true }
+    { replace: false }
   );
 
   await saveAiTags(
@@ -768,7 +820,7 @@ export async function restoreFullDatasetFromAccounts(
         source: a.ai_source || "manual",
         tagged_at: nowIso()
       })),
-    { replace: true }
+    { replace: false }
   );
 
   await saveUnfollowHistory(
@@ -784,7 +836,7 @@ export async function restoreFullDatasetFromAccounts(
         unfollow_attempt_count: a.unfollow_attempt_count,
         unfollow_started_at: a.unfollow_started_at
       })),
-    { replace: true }
+    { replace: true, scope }
   );
 
   await saveReviewChanges(
@@ -793,14 +845,17 @@ export async function restoreFullDatasetFromAccounts(
       account_id: a.account_id,
       review_status: a.review_status
     })),
-    { replace: true }
+    { replace: true, scope }
   );
 
-  await rebuildUnfollowQueue(sourceUserId);
-  return loadDataset(sourceUserId);
+  await rebuildUnfollowQueue(sourceUserId, scope);
+  return loadDataset(sourceUserId, scope);
 }
 
-export async function rebuildUnfollowQueue(sourceUserId = ""): Promise<{
+export async function rebuildUnfollowQueue(
+  sourceUserId = "",
+  scope: ListScope = "following"
+): Promise<{
   queue: UnfollowQueueItem[];
   queued: number;
   ignored_processed: number;
@@ -810,9 +865,9 @@ export async function rebuildUnfollowQueue(sourceUserId = ""): Promise<{
   if (!isNumericId(uid)) {
     return { queue: [], queued: 0, ignored_processed: 0, ignored_whitelisted: 0 };
   }
-  const dataset = await loadDataset(uid);
+  const dataset = await loadDataset(uid, scope);
   const existingQueue = await activeAdapter.get<UnfollowQueueItem[]>(
-    STORAGE_KEYS.queueStore(uid),
+    STORAGE_KEYS.queueStoreByScope(uid, scope),
     []
   );
   const prevMap = new Map(existingQueue.map((q) => [String(q.account_id), q]));
@@ -854,7 +909,7 @@ export async function rebuildUnfollowQueue(sourceUserId = ""): Promise<{
     });
   }
 
-  await activeAdapter.set(STORAGE_KEYS.queueStore(uid), queue);
+  await activeAdapter.set(STORAGE_KEYS.queueStoreByScope(uid, scope), queue);
   return {
     queue,
     queued: queue.length,
@@ -863,26 +918,31 @@ export async function rebuildUnfollowQueue(sourceUserId = ""): Promise<{
   };
 }
 
-export async function loadUnfollowQueue(sourceUserId = ""): Promise<UnfollowQueueItem[]> {
+export async function loadUnfollowQueue(
+  sourceUserId = "",
+  scope: ListScope = "following"
+): Promise<UnfollowQueueItem[]> {
   const uid = String(sourceUserId || (await getActiveSourceId())).trim();
   if (!isNumericId(uid)) return [];
-  const result = await rebuildUnfollowQueue(uid);
+  const result = await rebuildUnfollowQueue(uid, scope);
   return result.queue;
 }
 
 export async function loadBatchCheckpoint(
-  sourceUserId = ""
+  sourceUserId = "",
+  scope: ListScope = "following"
 ): Promise<UnfollowBatchCheckpoint | null> {
   const uid = String(sourceUserId || (await getActiveSourceId())).trim();
   if (!isNumericId(uid)) return null;
   return activeAdapter.get<UnfollowBatchCheckpoint | null>(
-    STORAGE_KEYS.batchStore(uid),
+    STORAGE_KEYS.batchStoreByScope(uid, scope),
     null
   );
 }
 
 export async function saveBatchCheckpoint(
-  checkpoint: UnfollowBatchCheckpoint
+  checkpoint: UnfollowBatchCheckpoint,
+  scope: ListScope = "following"
 ): Promise<UnfollowBatchCheckpoint> {
   const uid = String(checkpoint.source_user_id || (await getActiveSourceId())).trim();
   if (!isNumericId(uid)) throw new Error("缺少有效 source_user_id，无法保存批次检查点。");
@@ -891,21 +951,22 @@ export async function saveBatchCheckpoint(
     source_user_id: uid,
     updated_at: nowIso()
   };
-  await activeAdapter.set(STORAGE_KEYS.batchStore(uid), next);
+  await activeAdapter.set(STORAGE_KEYS.batchStoreByScope(uid, scope), next);
   return next;
 }
 
 export async function clearBatchCheckpoint(
   sourceUserId = "",
-  batchId = ""
+  batchId = "",
+  scope: ListScope = "following"
 ): Promise<void> {
   const uid = String(sourceUserId || (await getActiveSourceId())).trim();
   if (!isNumericId(uid)) return;
   if (batchId) {
-    const current = await loadBatchCheckpoint(uid);
+    const current = await loadBatchCheckpoint(uid, scope);
     if (current && current.batch_id !== batchId) return;
   }
-  await activeAdapter.remove(STORAGE_KEYS.batchStore(uid));
+  await activeAdapter.remove(STORAGE_KEYS.batchStoreByScope(uid, scope));
 }
 
 export async function loadSchedulerSettings(
@@ -956,13 +1017,20 @@ export async function saveSchedulerSettings(
 export interface AutoStartTrigger {
   id: string;
   source_user_id: string;
+  scope?: ListScope;
   requested_at: number;
 }
 
-export async function requestAutoStartUnfollow(sourceUserId: string): Promise<AutoStartTrigger> {
+export async function requestAutoStartUnfollow(
+  sourceUserId: string,
+  scope: ListScope = "following"
+): Promise<AutoStartTrigger> {
+  const cleanScope: ListScope = scope === "followers" ? "followers" : "following";
+  await setActiveScope(cleanScope);
   const trigger: AutoStartTrigger = {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     source_user_id: String(sourceUserId || "").trim(),
+    scope: cleanScope,
     requested_at: Date.now()
   };
   await activeAdapter.set(STORAGE_KEYS.AUTO_START_TRIGGER, trigger);
@@ -1052,8 +1120,10 @@ export async function acquireTaskLease(
   if (existing?.owner_id && Number(existing.expires_at || 0) > now) {
     const names: Record<TaskLease["task_type"], string> = {
       following: "关注列表导出",
+      followers: "粉丝列表导出",
       "profile-probe": "最近推文探测",
       unfollow: "批量取消关注",
+      "remove-follower": "批量移除粉丝",
       "ai-tag": "AI 智能分类"
     };
     throw new Error(`另一个标签页正在运行「${names[taskType]}」任务，请勿重复启动。`);
@@ -1107,23 +1177,52 @@ export async function releaseTaskLease(lease: TaskLease | null): Promise<void> {
   }
 }
 
-export async function clearActiveAccountData(sourceUserId = ""): Promise<string> {
+export async function clearActiveAccountData(
+  sourceUserId = "",
+  scope?: ListScope
+): Promise<string> {
   const uid = String(sourceUserId || (await getActiveSourceId())).trim();
   if (!isNumericId(uid)) return "";
+  if (scope === "following" || scope === "followers") {
+    await Promise.all([
+      activeAdapter.remove(STORAGE_KEYS.baseDatasetByScope(uid, scope)),
+      activeAdapter.remove(STORAGE_KEYS.reviewStoreByScope(uid, scope)),
+      activeAdapter.remove(STORAGE_KEYS.historyStoreByScope(uid, scope)),
+      activeAdapter.remove(STORAGE_KEYS.queueStoreByScope(uid, scope)),
+      activeAdapter.remove(STORAGE_KEYS.batchStoreByScope(uid, scope)),
+      activeAdapter.remove(
+        STORAGE_KEYS.taskLease(uid, scope === "followers" ? "followers" : "following")
+      ),
+      activeAdapter.remove(
+        STORAGE_KEYS.taskLease(
+          uid,
+          scope === "followers" ? "remove-follower" : "unfollow"
+        )
+      )
+    ]);
+    return uid;
+  }
   await Promise.all([
-    activeAdapter.remove(STORAGE_KEYS.baseDataset(uid)),
+    activeAdapter.remove(STORAGE_KEYS.baseDatasetByScope(uid, "following")),
+    activeAdapter.remove(STORAGE_KEYS.baseDatasetByScope(uid, "followers")),
     activeAdapter.remove(STORAGE_KEYS.probeStore(uid)),
-    activeAdapter.remove(STORAGE_KEYS.reviewStore(uid)),
+    activeAdapter.remove(STORAGE_KEYS.reviewStoreByScope(uid, "following")),
+    activeAdapter.remove(STORAGE_KEYS.reviewStoreByScope(uid, "followers")),
     activeAdapter.remove(STORAGE_KEYS.whitelistStore(uid)),
     activeAdapter.remove(STORAGE_KEYS.aiTagStore(uid)),
-    activeAdapter.remove(STORAGE_KEYS.historyStore(uid)),
-    activeAdapter.remove(STORAGE_KEYS.queueStore(uid)),
-    activeAdapter.remove(STORAGE_KEYS.batchStore(uid)),
+    activeAdapter.remove(STORAGE_KEYS.historyStoreByScope(uid, "following")),
+    activeAdapter.remove(STORAGE_KEYS.historyStoreByScope(uid, "followers")),
+    activeAdapter.remove(STORAGE_KEYS.queueStoreByScope(uid, "following")),
+    activeAdapter.remove(STORAGE_KEYS.queueStoreByScope(uid, "followers")),
+    activeAdapter.remove(STORAGE_KEYS.batchStoreByScope(uid, "following")),
+    activeAdapter.remove(STORAGE_KEYS.batchStoreByScope(uid, "followers")),
     activeAdapter.remove(STORAGE_KEYS.unfollowTemplate(uid)),
     activeAdapter.remove(STORAGE_KEYS.logs(uid)),
     activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "following")),
+    activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "followers")),
     activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "profile-probe")),
     activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "unfollow")),
+    activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "remove-follower")),
     activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "ai-tag"))
   ]);
   return uid;

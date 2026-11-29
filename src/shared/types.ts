@@ -1,3 +1,5 @@
+export type ListScope = "following" | "followers";
+
 export type ReviewStatus = "" | "keep" | "remove" | "done";
 
 export type ProbeDataStatus =
@@ -31,7 +33,8 @@ export interface BaseAccountRecord {
   profile_url: string;
   avatar_url: string;
   bio: string;
-  followed_by: boolean; // 对方是否关注了我（互关状态）
+  followed_by: boolean; // 对方是否关注了我
+  following?: boolean; // 我是否关注了对方（粉丝列表用于判断是否互关）
   is_blue_verified: boolean;
   verified_type: string;
   followers_count: number | null;
@@ -83,7 +86,8 @@ export interface MergedAccount
 }
 
 export interface FollowingCaptureTemplate {
-  endpoint: string; // e.g. https://x.com/i/api/graphql/{queryId}/Following
+  scope?: ListScope;
+  endpoint: string; // e.g. https://x.com/i/api/graphql/{queryId}/Following or /Followers
   query_id: string;
   source_user_id: string;
   variables: Record<string, unknown>;
@@ -190,7 +194,13 @@ export interface LogEntry {
 export interface TaskLease {
   key: string;
   owner_id: string;
-  task_type: "following" | "profile-probe" | "unfollow" | "ai-tag";
+  task_type:
+    | "following"
+    | "followers"
+    | "profile-probe"
+    | "unfollow"
+    | "remove-follower"
+    | "ai-tag";
   source_user_id: string;
   started_at: string;
   heartbeat_at: string;

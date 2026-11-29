@@ -1,6 +1,7 @@
 import type {
   AiProviderSettings,
   AiTagRecord,
+  ListScope,
   MergedAccount,
   ProgressUpdate
 } from "./types";
@@ -160,16 +161,17 @@ export async function classifyBatchWithLlm(
 
 export async function runAiClassification(options: {
   sourceUserId?: string;
+  scope?: ListScope;
   mode: "heuristic" | "llm";
   overwriteExisting?: boolean;
   controller: TaskController;
   onProgress?: (u: ProgressUpdate) => void;
   jitterVerifyLease?: boolean;
 }): Promise<number> {
-  const dataset = await loadDataset(options.sourceUserId);
+  const dataset = await loadDataset(options.sourceUserId, options.scope || "following");
   const sourceUserId = dataset.source_user_id;
   if (!sourceUserId || dataset.accounts.length === 0) {
-    throw new Error("请先载入或导出关注账号列表。");
+    throw new Error("请先载入或导出当前模式的账号列表。");
   }
 
   const lease = await acquireTaskLease(

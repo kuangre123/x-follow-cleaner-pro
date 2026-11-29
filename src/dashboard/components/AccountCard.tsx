@@ -1,16 +1,19 @@
 import React, { memo, useState } from "react";
 import {
+  AlertTriangle,
   BadgeCheck,
   Lock,
   Shield,
   ShieldCheck,
   Tag
 } from "lucide-react";
-import type { MergedAccount, ReviewStatus } from "../../shared/types";
+import type { ListScope, MergedAccount, ReviewStatus } from "../../shared/types";
+import { isMutualForScope, isSuspectedBotFollower } from "../../shared/smart-rules";
 import { formatCompactNumber } from "../../shared/utils";
 
 interface AccountCardProps {
   account: MergedAccount;
+  scope?: ListScope;
   availableCategories: string[];
   onReviewChange: (accountId: string, nextStatus: ReviewStatus) => void;
   onToggleWhitelist: (accountId: string, nextWhitelisted: boolean) => void;
@@ -19,12 +22,16 @@ interface AccountCardProps {
 
 export const AccountCard = memo(function AccountCard({
   account,
+  scope = "following",
   availableCategories,
   onReviewChange,
   onToggleWhitelist,
   onCategoryChange
 }: AccountCardProps) {
   const [imgError, setImgError] = useState(false);
+  const isFollowers = scope === "followers";
+  const isMutual = isMutualForScope(account, scope);
+  const suspectedBot = isFollowers && isSuspectedBotFollower(account);
   const isProcessed =
     account.unfollow_status === "success" || Boolean(account.unfollowed_at);
 
@@ -85,15 +92,22 @@ export const AccountCard = memo(function AccountCard({
               <span className="text-xs text-slate-500 truncate">@{account.screen_name}</span>
 
               {/* Mutual vs One-way pill */}
-              {account.followed_by ? (
+              {isMutual ? (
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">
                   互相关注
                 </span>
               ) : (
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600">
-                  单向关注
+                  {isFollowers ? "纯粉丝·未回关" : "单向关注"}
                 </span>
               )}
+
+              {suspectedBot ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-orange-100 text-orange-800 border border-orange-200">
+                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                  <span>疑似僵尸粉</span>
+                </span>
+              ) : null}
 
               {/* Interactive Category Selector Pill */}
               <label
@@ -199,8 +213,8 @@ export const AccountCard = memo(function AccountCard({
             {(
               [
                 ["keep", "保留"],
-                ["remove", "取消关注"],
-                ["done", "已取关"]
+                ["remove", isFollowers ? "移除粉丝" : "取消关注"],
+                ["done", isFollowers ? "已移除" : "已取关"]
               ] as const
             ).map(([val, label]) => {
               const active = account.review_status === val;
@@ -219,9 +233,9 @@ export const AccountCard = memo(function AccountCard({
                   disabled={isProcessed || blockedByWhitelist}
                   title={
                     blockedByWhitelist
-                      ? "永久白名单账号不可标记为取消关注"
+                      ? `永久白名单账号不可标记为${isFollowers ? "移除粉丝" : "取消关注"}`
                       : isProcessed
-                        ? "已完成取消关注的历史记录不可修改"
+                        ? "已完成处理的历史记录不可修改"
                         : undefined
                   }
                   onClick={() =>

@@ -29,12 +29,17 @@ import {
 } from "../src/shared/utils";
 import { classifyAccountWithHeuristics } from "../src/shared/ai-classifier";
 import {
+  computeFollowersAnalytics,
   filterAndSortAccounts,
   DEFAULT_FILTERS,
+  FOLLOWER_SMART_PRESET_RULES,
+  getSmartRulesForScope,
   isAccountChecked,
+  isSuspectedBotFollower,
   MAX_PROBE_BATCH_SIZE,
   SMART_PRESET_RULES
 } from "../src/shared/smart-rules";
+import { buildDemoFollowers } from "../src/shared/demo-data";
 import {
   runFollowingExport,
   runPassiveScrollExport,
@@ -833,5 +838,164 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
     expect(seenCursors).toEqual(["CURSOR_AT_250"]);
     expect(resumedDs.accounts).toHaveLength(251);
     expect(resumedDs.completed_following).toBe(true);
+  });
+
+  it("parses /Followers templates, isolates followers storage, and shares the whitelist across scopes", async () => {
+    const url =
+      "https://x.com/i/api/graphql/FoLLoW99/Followers?variables=%7B%22userId%22%3A%22404001%22%2C%22count%22%3A20%7D";
+    const tpl = parseFollowingTemplateFromRequest(url, {});
+    expect(tpl?.scope).toBe("followers");
+    const blueTpl = parseFollowingTemplateFromRequest(
+      url.replace("/Followers?", "/BlueVerifiedFollowers?"),
+      {}
+    );
+    expect(blueTpl?.scope).toBe("followers");
+    const followingTpl = parseFollowingTemplateFromRequest(
+      url.replace("/Followers?", "/Following?"),
+      {}
+    );
+    expect(followingTpl?.scope).toBe("following");
+
+    const users = extractUsersFromFollowingPayload({
+      entries: [
+        {
+          user_results: {
+            result: {
+              rest_id: "9001",
+              core: { screen_name: "mutual_fan", name: "Mutual Fan" },
+              relationship_perspectives: { following: true, followed_by: true }
+            }
+          }
+        },
+        {
+          user_results: {
+            result: {
+              rest_id: "9002",
+              core: { screen_name: "bot_fan", name: "Bot Fan" },
+              legacy: {
+                following: false,
+                followed_by: true,
+                statuses_count: 0,
+                default_profile_image: true,
+                followers_count: 0,
+                friends_count: 2000
+              }
+            }
+          }
+        }
+      ]
+    });
+    expect(users.find((u) => u.account_id === "9001")?.following).toBe(true);
+    expect(users.find((u) => u.account_id === "9002")?.following).toBe(false);
+
+    await upsertBaseAccounts("404001", users, { scope: "followers" });
+    const followersDs = await loadDataset("404001", "followers");
+    const followingDs = await loadDataset("404001", "following");
+    expect(followersDs.accounts).toHaveLength(2);
+    expect(followingDs.accounts).toHaveLength(0);
+
+    // Mutual filter in followers scope uses `following`
+    const mutualOnly = filterAndSortAccounts(
+      followersDs.accounts,
+      { ...DEFAULT_FILTERS, relationship: "mutual" },
+      "followers"
+    );
+    expect(mutualOnly.map((a) => a.account_id)).toEqual(["9001"]);
+
+    // Whitelist shared: whitelisting 9002 blocks remove in followers scope
+    await updateWhitelist("404001", ["9002"], true);
+    await saveReviewChanges(
+      "404001",
+      [{ account_id: "9002", review_status: "remove" }],
+      { scope: "followers" }
+    );
+    const q = await rebuildUnfollowQueue("404001", "followers");
+    expect(q.queued).toBe(0);
+    const reloaded = await loadDataset("404001", "followers");
+    expect(reloaded.accounts.find((a) => a.account_id === "9002")?.whitelisted).toBe(true);
+  });
+
+  it("computes follower analytics and detects zombie / spam followers", () => {
+    const followers = buildDemoFollowers("88482026").map((a) => ({
+      ...a,
+      ai_category: classifyAccountWithHeuristics(a).category
+    }));
+    const analytics = computeFollowersAnalytics(followers);
+    expect(analytics.total).toBe(followers.length);
+    expect(analytics.mutualCount).toBe(3);
+    expect(analytics.suspectedBotCount).toBeGreaterThanOrEqual(3);
+    expect(analytics.healthyScore).toBeLessThan(100);
+    expect(analytics.topCategories.length).toBeGreaterThan(0);
+
+    const rules = getSmartRulesForScope("followers");
+    expect(rules).toBe(FOLLOWER_SMART_PRESET_RULES);
+    const zombieRule = rules.find((r) => r.id === "zombie_bot_followers")!;
+    const zombieIds = followers.filter(zombieRule.match).map((a) => a.screen_name);
+    expect(zombieIds).toContain("user_8392018492");
+    expect(zombieIds).toContain("bot_shell_0042");
+    expect(zombieIds).not.toContain("solana_builder_cn");
+
+    const protectRule = rules.find((r) => r.id === "protect_follower_mutuals")!;
+    expect(followers.filter(protectRule.match)).toHaveLength(3);
+    expect(isSuspectedBotFollower(followers.find((a) => a.screen_name === "nextjs_hacker")!)).toBe(
+      false
+    );
+  });
+
+  it("removes followers via rpc.removeFollower in followers scope without touching following queue", async () => {
+    const demo = buildDemoFollowers("606001").map((a) => ({
+      ...a,
+      review_status:
+        a.screen_name === "bot_shell_0042" || a.screen_name === "free_usdt_drop888"
+          ? ("remove" as const)
+          : ("" as const)
+    }));
+    await restoreFullDatasetFromAccounts("606001", demo, "followers");
+
+    const removed: string[] = [];
+    let destroyCalls = 0;
+    const rpc: PageRpcBridge = {
+      async getAuthState() {
+        return { authenticated: true, loggedUserId: "606001", screenName: "me" };
+      },
+      async fetchFollowingPage() {
+        return { ok: true, status: 200, data: {}, errorText: "" };
+      },
+      async destroyFriendship() {
+        destroyCalls += 1;
+        return { ok: true, status: 200, bodyText: "{}" };
+      },
+      async removeFollower({ targetUserId, expectedSourceUserId }) {
+        expect(expectedSourceUserId).toBe("606001");
+        removed.push(targetUserId);
+        return { ok: true, status: 200, bodyText: '{"data":{}}' };
+      }
+    };
+
+    const result = await runUnfollowBatch({
+      sourceUserId: "606001",
+      scope: "followers",
+      intervalMs: 1000,
+      humanJitter: false,
+      coffeeBreak: false,
+      unfollowMethod: "dom_click",
+      rpc,
+      controller: (() => {
+        const c = new TaskController();
+        c.waitInterruptible = async () => true;
+        return c;
+      })(),
+      jitterVerifyLease: false
+    });
+
+    expect(result.succeeded).toBe(2);
+    expect(destroyCalls).toBe(0);
+    expect(removed.sort()).toEqual(["200004", "200005"]);
+
+    const after = await loadDataset("606001", "followers");
+    expect(
+      after.accounts.filter((a) => a.review_status === "done").map((a) => a.account_id).sort()
+    ).toEqual(["200004", "200005"]);
+    expect(await loadUnfollowQueue("606001", "following")).toHaveLength(0);
   });
 });

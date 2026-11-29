@@ -4,16 +4,17 @@ import panelStyles from "./panel-shadow.css?inline";
 import type {
   DatasetSnapshot,
   ExportMethod,
+  ListScope,
   ProgressUpdate,
   UnfollowExecutionMethod,
   UnfollowQueueItem,
   UnfollowSchedulerSettings
 } from "../shared/types";
 import {
-  appendLog,
   consumeAutoStartUnfollow,
   createEmptyDataset,
   DEFAULT_SCHEDULER_SETTINGS,
+  getActiveScope,
   getStorageAdapter,
   loadBatchCheckpoint,
   loadDataset,
@@ -22,6 +23,7 @@ import {
   resetFollowingProgress,
   saveCapturedFollowingTemplate,
   saveSchedulerSettings,
+  setActiveScope,
   STORAGE_KEYS,
   upsertBaseAccounts
 } from "../shared/storage";
@@ -78,6 +80,7 @@ function createMainWorldRpc(): PageRpcBridge {
     getAuthState: () => callMain("GET_AUTH_STATE"),
     passiveScrollStep: (args) => callMain("PASSIVE_SCROLL_STEP", args, 20_000),
     domUnfollowUser: (args) => callMain("DOM_UNFOLLOW_USER", args, 35_000),
+    removeFollower: (args) => callMain("REMOVE_FOLLOWER", args, 35_000),
     fetchFollowingPage: (args) => callMain("FETCH_FOLLOWING_PAGE", args),
     destroyFriendship: (args) => callMain("DESTROY_FRIENDSHIP", args)
   };
@@ -87,9 +90,18 @@ const rpc = createMainWorldRpc();
 
 type PanelStep = 1 | 2 | 3;
 
+function detectPathnameScope(): ListScope | null {
+  const p = window.location.pathname.toLowerCase();
+  if (/\/(followers|verified_followers)\/?$/.test(p)) return "followers";
+  if (/\/following\/?$/.test(p)) return "following";
+  return null;
+}
+
 function FloatingPanelApp() {
   const [open, setOpen] = useState(false);
   const [retracted, setRetracted] = useState(false);
+  const [scope, setScopeState] = useState<ListScope>("following");
+  const scopeRef = useRef<ListScope>("following");
   const [step, setStep] = useState<PanelStep>(1);
   const stepInitRef = useRef(false);
 
@@ -114,19 +126,42 @@ function FloatingPanelApp() {
   const unfollowCtrlRef = useRef<TaskController | null>(null);
   const checkingAutoRef = useRef(false);
 
-  const reloadAll = useCallback(async () => {
-    const ds = await loadDataset();
+  const isFollowers = scope === "followers";
+  const actionLabel = isFollowers ? "移除粉丝" : "取消关注";
+  const shortVerb = isFollowers ? "移除" : "取关";
+  const listLabel = isFollowers ? "粉丝名单" : "关注名单";
+
+  const reloadAll = useCallback(async (explicitScope?: ListScope) => {
+    let activeScope = explicitScope;
+    if (!activeScope) {
+      const urlScope =
+        !exportCtrlRef.current && !unfollowCtrlRef.current
+          ? detectPathnameScope()
+          : null;
+      if (urlScope) {
+        activeScope = urlScope;
+        await setActiveScope(urlScope);
+      } else {
+        activeScope = await getActiveScope();
+      }
+    }
+    scopeRef.current = activeScope;
+    setScopeState(activeScope);
+
+    const ds = await loadDataset("", activeScope);
     setDataset(ds);
     const activeUid = ds.source_user_id;
     let q: UnfollowQueueItem[] = [];
     if (activeUid) {
       const [loadedQueue, sched] = await Promise.all([
-        loadUnfollowQueue(activeUid),
+        loadUnfollowQueue(activeUid, activeScope),
         loadSchedulerSettings(activeUid)
       ]);
       q = loadedQueue;
       setQueue(loadedQueue);
       setScheduler(sched);
+    } else {
+      setQueue([]);
     }
     if (!stepInitRef.current && ds.accounts.length > 0) {
       stepInitRef.current = true;
@@ -141,6 +176,17 @@ function FloatingPanelApp() {
       .catch(() => {});
   }, []);
 
+  const handleSwitchScope = async (nextScope: ListScope) => {
+    if (exportRunning || unfollowRunning) return;
+    await setActiveScope(nextScope);
+    scopeRef.current = nextScope;
+    setScopeState(nextScope);
+    setExportProgress(null);
+    setUnfollowProgress(null);
+    stepInitRef.current = false;
+    await reloadAll(nextScope);
+  };
+
   const patchScheduler = async (patch: Partial<UnfollowSchedulerSettings>) => {
     const uid = dataset.source_user_id || authInfo.loggedUserId;
     if (!uid) {
@@ -151,11 +197,16 @@ function FloatingPanelApp() {
     setScheduler(saved);
   };
 
-  // Core helper to immediately start unfollow batch (used both by button AND by Dashboard jump auto-start!)
+  // Core helper to immediately start unfollow / follower-removal batch
   const launchUnfollowBatchNow = useCallback(
-    async (explicitSourceId?: string) => {
+    async (explicitSourceId?: string, explicitScope?: ListScope) => {
       if (unfollowCtrlRef.current) return;
-      const ds = await loadDataset(explicitSourceId);
+      const runScope: ListScope = explicitScope || scopeRef.current || "following";
+      await setActiveScope(runScope);
+      scopeRef.current = runScope;
+      setScopeState(runScope);
+
+      const ds = await loadDataset(explicitSourceId, runScope);
       if (!ds.source_user_id) return;
       const sched = await loadSchedulerSettings(ds.source_user_id);
 
@@ -181,6 +232,7 @@ function FloatingPanelApp() {
         }
         await runUnfollowBatch({
           sourceUserId: ds.source_user_id,
+          scope: runScope,
           batchSize: sched.batch_size,
           intervalMs: sched.interval_seconds * 1000,
           deferMs: sched.batch_interval_hours * 3600_000,
@@ -198,20 +250,21 @@ function FloatingPanelApp() {
       } finally {
         unfollowCtrlRef.current = null;
         setUnfollowRunning(false);
-        await reloadAll();
+        await reloadAll(runScope);
       }
     },
     [reloadAll]
   );
 
-  // Check if user just jumped here from Dashboard ("前往 X 并自动开始取消关注")
+  // Check if user just jumped here from Dashboard ("前往 X 自动开始...")
   const checkDashboardAutoStartTrigger = useCallback(async () => {
     if (unfollowCtrlRef.current) return;
     const trigger = await consumeAutoStartUnfollow();
     if (!trigger) return;
-    // Give X SPA ~900ms to finish rendering auth/DOM if this tab just opened
+    const targetScope: ListScope =
+      trigger.scope === "followers" ? "followers" : "following";
     setTimeout(() => {
-      void launchUnfollowBatchNow(trigger.source_user_id);
+      void launchUnfollowBatchNow(trigger.source_user_id, targetScope);
     }, 900);
   }, [launchUnfollowBatchNow]);
 
@@ -228,7 +281,7 @@ function FloatingPanelApp() {
         );
         if (tpl) {
           await saveCapturedFollowingTemplate(tpl);
-          await reloadAll();
+          await reloadAll(scopeRef.current);
         }
       }
 
@@ -240,8 +293,9 @@ function FloatingPanelApp() {
           "auto_hook"
         );
         if (!tpl) return;
+        const tplScope: ListScope =
+          tpl.scope === "followers" ? "followers" : "following";
 
-        // Check whether X's request carried a pagination cursor or was just a fresh Page-1 load
         let requestHadCursor = false;
         try {
           const u = new URL(rawUrl, window.location.origin);
@@ -256,20 +310,20 @@ function FloatingPanelApp() {
         if (users.length > 0) {
           const endReached = !cursor || cursor.startsWith("0|");
           await upsertBaseAccounts(tpl.source_user_id, users, {
+            scope: tplScope,
             captured_template: tpl,
             following_cursor: endReached ? "" : cursor,
             completed_following: endReached ? true : undefined,
-            // Never let a Page-1 reload overwrite an already-saved deep cursor at e.g. #250!
             preserveExistingCursor: !requestHadCursor
           });
-          await reloadAll();
+          await reloadAll(scopeRef.current);
         }
       }
     };
 
     window.addEventListener("message", onWindowMessage);
     const unsubStorage = getStorageAdapter().subscribe((changedKeys) => {
-      void reloadAll();
+      void reloadAll(scopeRef.current);
       if (changedKeys.includes(STORAGE_KEYS.AUTO_START_TRIGGER)) {
         void checkDashboardAutoStartTrigger();
       }
@@ -287,10 +341,11 @@ function FloatingPanelApp() {
     if (checkingAutoRef.current || unfollowCtrlRef.current) return;
     checkingAutoRef.current = true;
     try {
-      const ds = await loadDataset();
+      const currentScope = scopeRef.current;
+      const ds = await loadDataset("", currentScope);
       if (!ds.source_user_id) return;
       const [checkpoint, sched] = await Promise.all([
-        loadBatchCheckpoint(ds.source_user_id),
+        loadBatchCheckpoint(ds.source_user_id, currentScope),
         loadSchedulerSettings(ds.source_user_id)
       ]);
 
@@ -301,6 +356,7 @@ function FloatingPanelApp() {
         try {
           await runUnfollowBatch({
             sourceUserId: ds.source_user_id,
+            scope: currentScope,
             resumeBatchId: checkpoint.batch_id,
             mode: checkpoint.mode,
             unfollowMethod: sched.unfollow_method,
@@ -318,7 +374,7 @@ function FloatingPanelApp() {
         } finally {
           unfollowCtrlRef.current = null;
           setUnfollowRunning(false);
-          await reloadAll();
+          await reloadAll(currentScope);
         }
         return;
       }
@@ -330,7 +386,7 @@ function FloatingPanelApp() {
       ) {
         const dueMs = Date.parse(sched.next_run_at);
         if (Number.isFinite(dueMs) && dueMs <= Date.now()) {
-          void launchUnfollowBatchNow(ds.source_user_id);
+          void launchUnfollowBatchNow(ds.source_user_id, currentScope);
         }
       }
     } finally {
@@ -345,8 +401,10 @@ function FloatingPanelApp() {
     const onRuntimeMsg = (msg: any) => {
       if (msg?.type === "XFC_CHECK_AUTO_UNFOLLOW") void checkAutoAndRecovery();
       if (msg?.type === "XFC_AUTO_START_UNFOLLOW_NOW") {
+        const targetScope: ListScope =
+          msg.scope === "followers" ? "followers" : "following";
         void consumeAutoStartUnfollow().then(() => {
-          void launchUnfollowBatchNow(msg.sourceUserId);
+          void launchUnfollowBatchNow(msg.sourceUserId, targetScope);
         });
       }
     };
@@ -364,16 +422,19 @@ function FloatingPanelApp() {
   }, [checkAutoAndRecovery, launchUnfollowBatchNow]);
 
   const handleStartExport = async (forceRestart = false) => {
+    const runScope = scopeRef.current;
+    const targetPageName = runScope === "followers" ? "粉丝 (Followers)" : "正在关注 (Following)";
     const ctrl = new TaskController();
     exportCtrlRef.current = ctrl;
     setExportRunning(true);
     try {
       if (forceRestart && dataset.source_user_id) {
-        await resetFollowingProgress(dataset.source_user_id);
+        await resetFollowingProgress(dataset.source_user_id, runScope);
       }
 
       if (scheduler.export_method === "passive_scroll") {
         await runPassiveScrollExport({
+          scope: runScope,
           rpc,
           controller: ctrl,
           onProgress: setExportProgress
@@ -381,30 +442,36 @@ function FloatingPanelApp() {
         return;
       }
 
-      let tpl = (await loadDataset()).captured_template;
+      let tpl = (await loadDataset("", runScope)).captured_template;
 
-      // If no template captured yet, navigate to /following once to auto-capture it seamlessly!
+      // If no template captured yet for this scope, navigate to /following or /followers to capture it seamlessly!
       if (!tpl) {
         setExportProgress({
           phase: "request",
-          message: "正在进入「正在关注」列表自动捕获接口参数，请稍候 2 秒…"
+          message: `正在进入「${targetPageName}」列表自动捕获接口参数，请稍候 2 秒…`
         });
         if (rpc.passiveScrollStep) {
-          await rpc.passiveScrollStep({ screenName: authInfo.screenName });
+          await rpc.passiveScrollStep({
+            screenName: authInfo.screenName,
+            scope: runScope
+          });
         }
         const waitDeadline = Date.now() + 6_500;
         while (Date.now() < waitDeadline && !ctrl.stopRequested) {
           await new Promise((r) => setTimeout(r, 400));
-          tpl = (await loadDataset()).captured_template;
+          tpl = (await loadDataset("", runScope)).captured_template;
           if (tpl) break;
         }
       }
 
       if (!tpl) {
-        throw new Error("请先进入你的 X「正在关注 (Following)」列表页并向下轻滑一下以激活采集！");
+        throw new Error(
+          `请先进入你的 X「${targetPageName}」列表页并向下轻滑一下以激活采集！`
+        );
       }
 
       await runFollowingExport({
+        scope: runScope,
         template: tpl,
         rpc,
         controller: ctrl,
@@ -416,11 +483,12 @@ function FloatingPanelApp() {
     } finally {
       exportCtrlRef.current = null;
       setExportRunning(false);
-      await reloadAll();
+      await reloadAll(runScope);
     }
   };
 
   const openDashboard = () => {
+    void setActiveScope(scopeRef.current);
     if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
       void chrome.runtime.sendMessage({ type: "XFC_OPEN_DASHBOARD" });
     }
@@ -430,7 +498,6 @@ function FloatingPanelApp() {
     (q) => !["success", "skipped_unknown", "skipped_unavailable"].includes(q.status)
   );
   const totalCount = dataset.accounts.length;
-  const whitelistedCount = dataset.accounts.filter((a) => a.whitelisted).length;
   const autoActive =
     scheduler.mode === "auto" &&
     ["scheduled", "running"].includes(scheduler.auto_status);
@@ -453,7 +520,7 @@ function FloatingPanelApp() {
         },
         dataset.source_user_id
       );
-      await reloadAll();
+      await reloadAll(scopeRef.current);
     }
   };
 
@@ -463,7 +530,7 @@ function FloatingPanelApp() {
         <button
           type="button"
           className="xfc-edge-tab"
-          title="展开 X 取关向导"
+          title="展开 X 清理向导"
           onClick={() => setRetracted(false)}
         >
           ‹
@@ -476,7 +543,7 @@ function FloatingPanelApp() {
             onClick={() => setOpen((prev) => !prev)}
           >
             <span className="xfc-dot ready" />
-            <span>🛡 X 取关向导</span>
+            <span>{isFollowers ? "👥 X 粉丝向导" : "🛡 X 取关向导"}</span>
             {runnableQueue.length > 0 ? (
               <span style={{ opacity: 0.85 }}>({runnableQueue.length})</span>
             ) : null}
@@ -499,8 +566,10 @@ function FloatingPanelApp() {
         <aside className="xfc-panel">
           <header className="xfc-header">
             <div className="xfc-header-title">
-              <span>🛡 X 取关向导 Pro</span>
-              <span className="xfc-badge">三步极简版</span>
+              <span>🛡 X Follow Cleaner Pro</span>
+              <span className="xfc-badge">
+                {isFollowers ? "粉丝分析与清理" : "关注清理"}
+              </span>
             </div>
             <div className="xfc-header-actions">
               <button type="button" className="xfc-icon-btn" onClick={() => setOpen(false)}>
@@ -510,6 +579,26 @@ function FloatingPanelApp() {
           </header>
 
           <div className="xfc-body">
+            {/* Dual Mode Switcher */}
+            <div className="xfc-mode-switch">
+              <button
+                type="button"
+                disabled={exportRunning || unfollowRunning}
+                className={`xfc-mode-btn ${!isFollowers ? "active" : ""}`}
+                onClick={() => void handleSwitchScope("following")}
+              >
+                🎯 管理关注 (取关)
+              </button>
+              <button
+                type="button"
+                disabled={exportRunning || unfollowRunning}
+                className={`xfc-mode-btn followers ${isFollowers ? "active" : ""}`}
+                onClick={() => void handleSwitchScope("followers")}
+              >
+                👥 分析粉丝 (移除)
+              </button>
+            </div>
+
             {/* Clean 3-Step Wizard Tabs */}
             <div className="xfc-stepper">
               <button
@@ -517,7 +606,7 @@ function FloatingPanelApp() {
                 className={`xfc-step-tab ${step === 1 ? "active" : totalCount > 0 ? "done" : ""}`}
                 onClick={() => setStep(1)}
               >
-                ① 采集名单
+                ① 采集{isFollowers ? "粉丝" : "名单"}
               </button>
               <button
                 type="button"
@@ -527,14 +616,14 @@ function FloatingPanelApp() {
                   openDashboard();
                 }}
               >
-                ② 打开筛选页 ↗
+                ② {isFollowers ? "画像筛选页 ↗" : "打开筛选页 ↗"}
               </button>
               <button
                 type="button"
                 className={`xfc-step-tab ${step === 3 ? "active" : ""}`}
                 onClick={() => setStep(3)}
               >
-                ③ 自动取关
+                ③ 自动{shortVerb}
               </button>
             </div>
 
@@ -543,12 +632,12 @@ function FloatingPanelApp() {
               <section className="xfc-card">
                 <h3 className="xfc-card-title">
                   <span className="xfc-step-num">1</span>
-                  <span>第一步：断点续传采集关注名单</span>
+                  <span>第一步：断点续传采集{listLabel}</span>
                 </h3>
                 <p className="xfc-note" style={{ marginBottom: 8 }}>
                   {dataset.completed_following && totalCount > 0 ? (
                     <>
-                      ✅ <strong>全部 {totalCount} 位关注已采集完成！</strong>
+                      ✅ <strong>全部 {totalCount} 位{listLabel}已采集完成！</strong>
                     </>
                   ) : totalCount > 0 && dataset.following_cursor ? (
                     <>
@@ -557,7 +646,8 @@ function FloatingPanelApp() {
                     </>
                   ) : (
                     <>
-                      当前已存 <strong>{totalCount}</strong> 人。点击下方按钮按游标分页快速拉取并自动完成 12 大领域归类。
+                      当前已存 <strong>{totalCount}</strong> 人。点击下方按钮按游标分页快速拉取
+                      {isFollowers ? "并生成粉丝画像与僵尸粉分析" : "并自动完成 12 大领域归类"}。
                     </>
                   )}
                 </p>
@@ -571,10 +661,10 @@ function FloatingPanelApp() {
                     {exportRunning
                       ? "正在从断点拉取中…"
                       : dataset.completed_following && totalCount > 0
-                        ? "重新从头同步最新名单"
+                        ? `重新从头同步最新${listLabel}`
                         : totalCount > 0 && dataset.following_cursor
                           ? `继续断点采集（跳过前 ${totalCount} 人）`
-                          : "开始采集关注名单"}
+                          : `开始采集${listLabel}`}
                   </button>
                   {exportRunning ? (
                     <button
@@ -639,7 +729,9 @@ function FloatingPanelApp() {
                       className="xfc-btn accent"
                       onClick={openDashboard}
                     >
-                      下一步：打开分类挑选页 ↗
+                      {isFollowers
+                        ? "下一步：打开粉丝画像与清理页 ↗"
+                        : "下一步：打开分类挑选页 ↗"}
                     </button>
                   </div>
                 ) : null}
@@ -651,10 +743,22 @@ function FloatingPanelApp() {
               <section className="xfc-card">
                 <h3 className="xfc-card-title">
                   <span className="xfc-step-num">2</span>
-                  <span>第二步：在全屏筛选页勾选要取关的人</span>
+                  <span>
+                    {isFollowers
+                      ? "第二步：查看粉丝画像并勾选要移除的粉丝"
+                      : "第二步：在全屏筛选页勾选要取关的人"}
+                  </span>
                 </h3>
                 <p className="xfc-note" style={{ marginBottom: 10 }}>
-                  已为你打开全屏筛选向导页！请在筛选页按 <strong>Web3 / 编程 / 创作者 / 投资 / 金融 / 八卦</strong> 等分类勾选，再点底部的「前往 X 自动取消关注」即可自动开跑。
+                  {isFollowers ? (
+                    <>
+                      已为你打开全屏工作台！可查看<strong>粉丝健康度、领域画像、疑似僵尸粉占比</strong>，勾选后点底部「前往 X 自动开始移除粉丝」即可自动开跑。
+                    </>
+                  ) : (
+                    <>
+                      已为你打开全屏筛选向导页！请在筛选页按 <strong>Web3 / 编程 / 创作者 / 投资 / 金融 / 八卦</strong> 等分类勾选，再点底部的「前往 X 自动开始取消关注」即可自动开跑。
+                    </>
+                  )}
                 </p>
                 <div className="xfc-row">
                   <button type="button" className="xfc-btn accent" onClick={openDashboard}>
@@ -664,13 +768,15 @@ function FloatingPanelApp() {
 
                 {runnableQueue.length > 0 ? (
                   <div className="xfc-wizard-nav">
-                    <span className="xfc-note">已选定 {runnableQueue.length} 人待取关</span>
+                    <span className="xfc-note">
+                      已选定 {runnableQueue.length} 人待{shortVerb}
+                    </span>
                     <button
                       type="button"
                       className="xfc-btn danger"
                       onClick={() => void launchUnfollowBatchNow()}
                     >
-                      立即开始自动取关 ({runnableQueue.length}人) →
+                      立即开始自动{shortVerb} ({runnableQueue.length}人) →
                     </button>
                   </div>
                 ) : null}
@@ -682,18 +788,23 @@ function FloatingPanelApp() {
               <section className="xfc-card">
                 <h3 className="xfc-card-title">
                   <span className="xfc-step-num">3</span>
-                  <span>第三步：自动分批取消关注</span>
+                  <span>第三步：自动分批{actionLabel}</span>
                 </h3>
 
                 <div className="xfc-safety-shield" style={{ marginBottom: 8 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700 }}>
-                    <span>待取关：{runnableQueue.length} 人</span>
+                    <span>
+                      待{shortVerb}：{runnableQueue.length} 人
+                    </span>
                     <span>
                       24h 安全额度：{quota.usedLast24h} / {quota.dailyCap} 人
                     </span>
                   </div>
                   <div style={{ opacity: 0.85 }}>
-                    每人间隔约 {scheduler.interval_seconds} 秒 · 请保持当前 X 页面在前台。
+                    每人间隔约 {scheduler.interval_seconds} 秒 ·{" "}
+                    {isFollowers
+                      ? "移除粉丝不会通知对方，亦不会将其留在拉黑列表。"
+                      : "请保持当前 X 页面打开即可连续完成。"}
                   </div>
                 </div>
 
@@ -704,7 +815,7 @@ function FloatingPanelApp() {
                       className="xfc-btn danger"
                       onClick={handleStopUnfollowOrAuto}
                     >
-                      {autoActive ? "停止自动执行计划" : "暂停当前取消关注"}
+                      {autoActive ? "停止自动执行计划" : `暂停当前${actionLabel}`}
                     </button>
                   ) : (
                     <button
@@ -715,7 +826,7 @@ function FloatingPanelApp() {
                     >
                       {quota.exhausted
                         ? "今日 24h 安全额度已满（明日继续）"
-                        : `立即开始取消关注（本批 ${effectiveNextCount} 人）`}
+                        : `立即开始${actionLabel}（本批 ${effectiveNextCount} 人）`}
                     </button>
                   )}
                 </div>
@@ -738,18 +849,20 @@ function FloatingPanelApp() {
                 ) : null}
 
                 <details className="xfc-details">
-                  <summary>调节取关速度与单批人数（当前间隔 {scheduler.interval_seconds} 秒）</summary>
+                  <summary>
+                    调节速度与单批人数（当前间隔 {scheduler.interval_seconds} 秒）
+                  </summary>
                   <div className="xfc-row">
                     <label className="xfc-field">
                       <span>每批人数</span>
                       <input
                         type="number"
                         min={1}
-                        max={50}
+                        max={500}
                         disabled={unfollowRunning}
                         value={scheduler.batch_size}
                         onChange={(e) =>
-                          void patchScheduler({ batch_size: Number(e.target.value) || 15 })
+                          void patchScheduler({ batch_size: Number(e.target.value) || 200 })
                         }
                       />
                     </label>
@@ -758,10 +871,11 @@ function FloatingPanelApp() {
                       <input
                         type="number"
                         min={1}
+                        step={0.5}
                         disabled={unfollowRunning}
                         value={scheduler.interval_seconds}
                         onChange={(e) =>
-                          void patchScheduler({ interval_seconds: Number(e.target.value) || 3 })
+                          void patchScheduler({ interval_seconds: Number(e.target.value) || 2.5 })
                         }
                       />
                     </label>
@@ -770,45 +884,47 @@ function FloatingPanelApp() {
                       <input
                         type="number"
                         min={5}
-                        max={200}
+                        max={500}
                         disabled={unfollowRunning}
                         value={scheduler.daily_cap}
                         onChange={(e) =>
-                          void patchScheduler({ daily_cap: Number(e.target.value) || 50 })
+                          void patchScheduler({ daily_cap: Number(e.target.value) || 200 })
                         }
                       />
                     </label>
                   </div>
-                  <div className="xfc-pill-group" style={{ marginTop: 8 }}>
-                    <label
-                      className={`xfc-pill-choice ${scheduler.unfollow_method === "dom_click" ? "active" : ""}`}
-                    >
-                      <input
-                        type="radio"
-                        checked={scheduler.unfollow_method === "dom_click"}
-                        onChange={() =>
-                          void patchScheduler({
-                            unfollow_method: "dom_click" as UnfollowExecutionMethod
-                          })
-                        }
-                      />
-                      <span>🔒 原生拟人点击</span>
-                    </label>
-                    <label
-                      className={`xfc-pill-choice ${scheduler.unfollow_method === "rest_api" ? "active" : ""}`}
-                    >
-                      <input
-                        type="radio"
-                        checked={scheduler.unfollow_method === "rest_api"}
-                        onChange={() =>
-                          void patchScheduler({
-                            unfollow_method: "rest_api" as UnfollowExecutionMethod
-                          })
-                        }
-                      />
-                      <span>⚡ 接口极速模式</span>
-                    </label>
-                  </div>
+                  {!isFollowers ? (
+                    <div className="xfc-pill-group" style={{ marginTop: 8 }}>
+                      <label
+                        className={`xfc-pill-choice ${scheduler.unfollow_method === "dom_click" ? "active" : ""}`}
+                      >
+                        <input
+                          type="radio"
+                          checked={scheduler.unfollow_method === "dom_click"}
+                          onChange={() =>
+                            void patchScheduler({
+                              unfollow_method: "dom_click" as UnfollowExecutionMethod
+                            })
+                          }
+                        />
+                        <span>🔒 原生拟人点击</span>
+                      </label>
+                      <label
+                        className={`xfc-pill-choice ${scheduler.unfollow_method === "rest_api" ? "active" : ""}`}
+                      >
+                        <input
+                          type="radio"
+                          checked={scheduler.unfollow_method === "rest_api"}
+                          onChange={() =>
+                            void patchScheduler({
+                              unfollow_method: "rest_api" as UnfollowExecutionMethod
+                            })
+                          }
+                        />
+                        <span>⚡ 接口极速模式</span>
+                      </label>
+                    </div>
+                  ) : null}
                 </details>
 
                 <div className="xfc-wizard-nav">
