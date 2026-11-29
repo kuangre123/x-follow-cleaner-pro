@@ -1,17 +1,13 @@
 import React, { memo, useState } from "react";
 import {
   BadgeCheck,
-  CheckCircle2,
-  Clock,
-  ExternalLink,
   Lock,
   Shield,
   ShieldCheck,
   Tag
 } from "lucide-react";
 import type { MergedAccount, ReviewStatus } from "../../shared/types";
-import { formatCompactNumber, formatShortDate } from "../../shared/utils";
-import { getProbeKind, getProbeStatusLabel, isAccountChecked } from "../../shared/smart-rules";
+import { formatCompactNumber } from "../../shared/utils";
 
 interface AccountCardProps {
   account: MergedAccount;
@@ -29,8 +25,6 @@ export const AccountCard = memo(function AccountCard({
   onCategoryChange
 }: AccountCardProps) {
   const [imgError, setImgError] = useState(false);
-  const checked = isAccountChecked(account);
-  const probeKind = getProbeKind(account);
   const isProcessed =
     account.unfollow_status === "success" || Boolean(account.unfollowed_at);
 
@@ -43,15 +37,6 @@ export const AccountCard = memo(function AccountCard({
         : account.review_status === "done"
           ? "border-slate-200 bg-slate-100/60 opacity-75"
           : "border-slate-200 bg-white";
-
-  const probeBadgeTone =
-    probeKind === "ok"
-      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-      : probeKind === "empty"
-        ? "bg-amber-50 text-amber-700 border-amber-200"
-        : probeKind === "pending"
-          ? "bg-slate-100 text-slate-600 border-slate-200"
-          : "bg-rose-50 text-rose-700 border-rose-200";
 
   const initial = (account.name || account.screen_name || "?").slice(0, 1).toUpperCase();
 
@@ -112,7 +97,11 @@ export const AccountCard = memo(function AccountCard({
 
               {/* Interactive Category Selector Pill */}
               <label
-                title={account.ai_reason ? `${account.ai_reason}（点击可手动修改分类）` : "点击可修改领域分类"}
+                title={
+                  account.ai_reason
+                    ? `${account.ai_reason}（点击可手动修改分类）`
+                    : "点击可修改领域分类"
+                }
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-violet-100 hover:bg-violet-200/80 text-violet-900 border border-violet-200 cursor-pointer transition"
               >
                 <Tag className="w-3 h-3 text-violet-600 shrink-0" />
@@ -131,21 +120,11 @@ export const AccountCard = memo(function AccountCard({
                 </select>
               </label>
 
-              {/* Explicit Checked / Unchecked Marker + Probe Result */}
-              {checked ? (
-                <span
-                  title={`已于 ${formatShortDate(account.fetched_at)} 完成检测，后续批次自动跳过不重复请求`}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${probeBadgeTone}`}
-                >
-                  <CheckCircle2 className="w-3 h-3 shrink-0" />
-                  <span>已检测 · {getProbeStatusLabel(account)}</span>
+              {account.statuses_count === 0 ? (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                  0 推文空号
                 </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
-                  <Clock className="w-3 h-3 shrink-0" />
-                  <span>未检测</span>
-                </span>
-              )}
+              ) : null}
             </div>
 
             {account.bio ? (
@@ -164,50 +143,29 @@ export const AccountCard = memo(function AccountCard({
           </div>
         </div>
 
-        {/* Middle: Metrics + Latest Activity */}
+        {/* Middle: Followers / Following / Tweet Count */}
         <div className="flex items-center gap-5 text-xs shrink-0 border-t lg:border-t-0 pt-2.5 lg:pt-0 border-slate-100">
-          <div className="min-w-[105px]">
-            <div className="text-[11px] text-slate-400">最近可见动态</div>
-            <div className="font-bold text-slate-900 mt-0.5">
-              {account.inactive_days != null
-                ? account.inactive_days === 0
-                  ? "今天活跃"
-                  : `${account.inactive_days.toLocaleString("zh-CN")} 天前`
-                : account.data_status === "empty_timeline" || account.statuses_count === 0
-                  ? "从未发推 (0 帖)"
-                  : "未知"}
-            </div>
-            <div className="text-[11px] text-slate-500">
-              {account.last_post_url ? (
-                <a
-                  href={account.last_post_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="hover:text-sky-600 inline-flex items-center gap-0.5"
-                >
-                  <span>{formatShortDate(account.last_post_at)}</span>
-                  <ExternalLink className="w-2.5 h-2.5" />
-                </a>
-              ) : (
-                formatShortDate(account.last_post_at)
-              )}
-            </div>
-          </div>
-
-          <div className="min-w-[90px]">
-            <div className="text-[11px] text-slate-400">粉丝 / 推文</div>
+          <div className="min-w-[88px]">
+            <div className="text-[11px] text-slate-400">粉丝 / 关注</div>
             <div className="font-bold text-slate-900 mt-0.5">
               {formatCompactNumber(account.followers_count)}
             </div>
             <div className="text-[11px] text-slate-500">
+              关注 {formatCompactNumber(account.following_count)}
+            </div>
+          </div>
+
+          <div className="min-w-[76px]">
+            <div className="text-[11px] text-slate-400">总发推数</div>
+            <div className="font-bold text-slate-900 mt-0.5">
               {account.statuses_count != null
-                ? `${formatCompactNumber(account.statuses_count)} 推文`
-                : `关注 ${formatCompactNumber(account.following_count)}`}
+                ? `${formatCompactNumber(account.statuses_count)} 条`
+                : "—"}
             </div>
           </div>
         </div>
 
-        {/* Right: Whitelist Shield + Review Decisions */}
+        {/* Right: Whitelist Shield + Clear Review Decisions */}
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
@@ -216,7 +174,7 @@ export const AccountCard = memo(function AccountCard({
             title={
               account.whitelisted
                 ? "已在永久白名单中（点击移出白名单）"
-                : "加入永久白名单（防止任何规则或批量操作误取关）"
+                : "加入永久白名单（永不误删）"
             }
             className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
               account.whitelisted
@@ -241,8 +199,8 @@ export const AccountCard = memo(function AccountCard({
             {(
               [
                 ["keep", "保留"],
-                ["remove", "待取消"],
-                ["done", "已处理"]
+                ["remove", "取消关注"],
+                ["done", "已取关"]
               ] as const
             ).map(([val, label]) => {
               const active = account.review_status === val;
@@ -261,18 +219,16 @@ export const AccountCard = memo(function AccountCard({
                   disabled={isProcessed || blockedByWhitelist}
                   title={
                     blockedByWhitelist
-                      ? "永久白名单账号不可标记为待取消"
+                      ? "永久白名单账号不可标记为取消关注"
                       : isProcessed
-                        ? "已执行取关的历史记录不可修改"
+                        ? "已完成取消关注的历史记录不可修改"
                         : undefined
                   }
                   onClick={() =>
                     onReviewChange(account.account_id, active ? "" : val)
                   }
                   className={`px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                    active
-                      ? activeClass
-                      : "text-slate-600 hover:text-slate-900"
+                    active ? activeClass : "text-slate-600 hover:text-slate-900"
                   } disabled:opacity-35 disabled:cursor-not-allowed`}
                 >
                   {label}

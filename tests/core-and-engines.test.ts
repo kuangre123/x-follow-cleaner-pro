@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  consumeAutoStartUnfollow,
   createMemoryAdapter,
   loadDataset,
   loadSchedulerSettings,
   loadUnfollowQueue,
   rebuildUnfollowQueue,
+  requestAutoStartUnfollow,
   restoreFullDatasetFromAccounts,
   saveReviewChanges,
   saveSchedulerSettings,
@@ -499,8 +501,15 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
     expect(quota.exhausted).toBe(true);
     expect(quota.nextSlotFreeAt).not.toBe("");
 
-    const jitterSample = computeHumanizedDelayMs(10, true, () => 0.5);
-    expect(jitterSample).toBeGreaterThanOrEqual(8200);
+    const jitterSample = computeHumanizedDelayMs(3, true, () => 0.5);
+    expect(jitterSample).toBeGreaterThanOrEqual(2500);
+    expect(jitterSample).toBeLessThanOrEqual(4000);
+
+    await requestAutoStartUnfollow("666001");
+    const firstConsume = await consumeAutoStartUnfollow();
+    expect(firstConsume?.source_user_id).toBe("666001");
+    // Must be one-shot so refreshing later does not re-trigger unexpectedly
+    expect(await consumeAutoStartUnfollow()).toBeNull();
     expect(
       evaluateSafetyPosture({
         unfollowMethod: "dom_click",

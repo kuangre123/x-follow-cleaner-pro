@@ -41,7 +41,7 @@ export const DEFAULT_FILTERS: FilterCriteria = {
   whitelistFilter: "all",
   aiCategory: "all",
   reviewFilter: "all",
-  sortBy: "inactive_desc"
+  sortBy: "statuses_asc"
 };
 
 export interface SmartPresetRule {
@@ -63,48 +63,36 @@ export const SMART_PRESET_RULES: SmartPresetRule[] = [
     match: (acc) => acc.followed_by && !acc.whitelisted
   },
   {
-    id: "zombie_unilateral_180d",
-    title: "单向关注 + 半年未发推 / 0 推文",
+    id: "zero_post_unilateral",
+    title: "单向关注 + 0 推文僵尸号",
+    badge: "立即可清",
+    description: "对方未回关、非白名单，且总发推数为 0（从未发帖的空壳号）。",
+    actionType: "mark_remove",
+    match: (acc) =>
+      !acc.whitelisted &&
+      !acc.followed_by &&
+      acc.review_status !== "done" &&
+      (acc.statuses_count === 0 || acc.data_status === "empty_timeline")
+  },
+  {
+    id: "low_tweet_unilateral",
+    title: "单向关注 + 发推少于 10 条低活号",
     badge: "高频清理",
-    description: "对方未回关、非永久白名单、非蓝标认证，且停更 ≥ 180 天或从未发推（0 帖）。",
+    description: "对方未回关、非蓝标、非白名单，且历史总发推数不足 10 条。",
     actionType: "mark_remove",
     match: (acc) =>
       !acc.whitelisted &&
       !acc.followed_by &&
       !acc.is_blue_verified &&
       acc.review_status !== "done" &&
-      ((acc.inactive_days != null && acc.inactive_days >= 180) ||
-        acc.statuses_count === 0 ||
-        acc.data_status === "empty_timeline")
-  },
-  {
-    id: "dormant_365d",
-    title: "重度停更 1 年以上死号",
-    badge: "深度瘦身",
-    description: "非白名单账号，且最近可见推文距今 ≥ 365 天或时间线为空。",
-    actionType: "mark_remove",
-    match: (acc) =>
-      !acc.whitelisted &&
-      acc.review_status !== "done" &&
-      ((acc.inactive_days != null && acc.inactive_days >= 365) ||
-        acc.data_status === "empty_timeline")
-  },
-  {
-    id: "suspended_or_deleted",
-    title: "已封禁 / 已注销失效账号",
-    badge: "无损清理",
-    description: "主页探测状态为账号已冻结 (suspended) 或账号不存在 (not_found)。",
-    actionType: "mark_remove",
-    match: (acc) =>
-      !acc.whitelisted &&
-      acc.review_status !== "done" &&
-      (acc.data_status === "suspended" || acc.data_status === "not_found")
+      acc.statuses_count != null &&
+      acc.statuses_count < 10
   },
   {
     id: "spam_or_promo",
-    title: "疑似营销 / 抽奖 / 批量互粉号",
-    badge: "AI 协同",
-    description: "未回关且命中「营销 / 抽奖号」分类，或关注超 1500 人但粉丝不足 150 人。",
+    title: "福利/营销号（或关注远大于粉丝）",
+    badge: "AI 识别",
+    description: "未回关且命中「福利 / 营销号」分类，或关注超 1500 人但粉丝不足 150 人。",
     actionType: "mark_remove",
     match: (acc) =>
       !acc.whitelisted &&
@@ -113,6 +101,18 @@ export const SMART_PRESET_RULES: SmartPresetRule[] = [
       (acc.ai_category === "福利 / 营销号" ||
         acc.ai_category === "营销 / 抽奖号" ||
         ((acc.following_count ?? 0) >= 1500 && (acc.followers_count ?? 0) < 150))
+  },
+  {
+    id: "all_unverified_one_way",
+    title: "全部未回关的非蓝标普通号",
+    badge: "快速瘦身",
+    description: "对方未回关、非蓝标认证且不在白名单中的所有单向关注账号。",
+    actionType: "mark_remove",
+    match: (acc) =>
+      !acc.whitelisted &&
+      !acc.followed_by &&
+      !acc.is_blue_verified &&
+      acc.review_status !== "done"
   }
 ];
 

@@ -63,29 +63,27 @@ export function computeHumanizedDelayMs(
   enableJitter = true,
   rng: () => number = Math.random
 ): number {
-  const baseMs = Math.max(2000, baseSeconds * 1000);
+  const baseMs = Math.max(1000, baseSeconds * 1000);
   if (!enableJitter) return baseMs;
 
-  // Triangular factor in [0.82, 1.88], centered around ~1.35x baseMs
-  const tri = (rng() + rng()) / 2; // [0, 1] peaked at 0.5
-  const factor = 0.82 + tri * 1.06;
-  // Occasional 15% chance of an extra 3-8s micro-distraction
-  const extraPause = rng() < 0.15 ? (3000 + rng() * 5000) : 0;
-  const msNoise = Math.floor(rng() * 437);
+  // Brisk, natural jitter in [0.85x, 1.25x] around baseSeconds (e.g. 3s -> ~2.6s to 3.8s)
+  const tri = (rng() + rng()) / 2;
+  const factor = 0.85 + tri * 0.4;
+  const msNoise = Math.floor(rng() * 180);
 
-  return Math.round(baseMs * factor + extraPause + msNoise);
+  return Math.round(baseMs * factor + msNoise);
 }
 
 /**
- * Determines the next randomized item count (5..7) before taking a longer "reading break",
- * and computes a 28..55s pause duration.
+ * Determines the next randomized item count (8..12) before taking a short reading pause,
+ * and computes a 10..18s pause duration when coffee_break is enabled.
  */
 export function nextCoffeeBreakThreshold(rng: () => number = Math.random): number {
-  return 5 + Math.floor(rng() * 3); // 5, 6, or 7 items
+  return 8 + Math.floor(rng() * 5);
 }
 
 export function computeCoffeeBreakMs(rng: () => number = Math.random): number {
-  return Math.round(28_000 + rng() * 27_000); // 28s - 55s
+  return Math.round(10_000 + rng() * 8_000);
 }
 
 export type RiskLevel = "low" | "medium" | "high";

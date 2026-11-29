@@ -1,5 +1,6 @@
 import { parsePublicProfileHtml } from "../shared/x-parser";
 import { classifyBatchWithLlm } from "../shared/ai-classifier";
+import { requestAutoStartUnfollow } from "../shared/storage";
 import type { AiProviderSettings, MergedAccount } from "../shared/types";
 
 const AUTO_ALARM_NAME = "xfc-pro-auto-unfollow-alarm";
@@ -47,6 +48,35 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     openOrFocusDashboard()
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message.type === "XFC_LAUNCH_AND_RUN_UNFOLLOW") {
+    const sourceUserId = String(message.sourceUserId || "").trim();
+    (async () => {
+      await requestAutoStartUnfollow(sourceUserId);
+      const xTabs = await chrome.tabs.query({
+        url: ["https://x.com/*", "https://twitter.com/*"]
+      });
+      if (xTabs.length > 0 && xTabs[0].id != null) {
+        const targetTab = xTabs[0];
+        await chrome.tabs.update(targetTab.id!, { active: true });
+        if (targetTab.windowId != null) {
+          await chrome.windows.update(targetTab.windowId, { focused: true });
+        }
+        chrome.tabs
+          .sendMessage(targetTab.id!, {
+            type: "XFC_AUTO_START_UNFOLLOW_NOW",
+            sourceUserId
+          })
+          .catch(() => {});
+      } else {
+        await chrome.tabs.create({ url: "https://x.com/following", active: true });
+      }
+      sendResponse({ ok: true });
+    })().catch((err) =>
+      sendResponse({ ok: false, error: err?.message || String(err) })
+    );
     return true;
   }
 

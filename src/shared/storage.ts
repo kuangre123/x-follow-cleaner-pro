@@ -159,7 +159,8 @@ export function getStorageAdapter(): RawKVAdapter {
 
 export const STORAGE_KEYS = {
   ACTIVE_SOURCE: "xfc:active-source:v1",
-  SETTINGS: "xfc:settings:v1",
+  SETTINGS: "xfc:settings:v2",
+  AUTO_START_TRIGGER: "xfc:auto-start-trigger:v1",
   AI_SETTINGS: "xfc:ai-settings:v1",
   baseDataset: (uid: string) => `xfc:accounts:v4:${uid}`,
   probeStore: (uid: string) => `xfc:probe:v1:${uid}`,
@@ -196,12 +197,12 @@ export const DEFAULT_SCHEDULER_SETTINGS: UnfollowSchedulerSettings = {
   mode: "manual",
   export_method: "passive_scroll",
   unfollow_method: "dom_click",
-  batch_size: 8,
-  interval_seconds: 12,
-  batch_interval_hours: 8,
-  daily_cap: 30,
+  batch_size: 15,
+  interval_seconds: 3,
+  batch_interval_hours: 6,
+  daily_cap: 50,
   human_jitter: true,
-  coffee_break: true,
+  coffee_break: false,
   auto_status: "manual",
   next_run_at: "",
   last_run_at: "",
@@ -898,13 +899,13 @@ export async function saveSchedulerSettings(
   const next: UnfollowSchedulerSettings = {
     ...prev,
     ...patch,
-    batch_size: Math.min(50, Math.max(1, Number(patch.batch_size ?? prev.batch_size ?? 8))),
-    interval_seconds: Math.max(3, Number(patch.interval_seconds ?? prev.interval_seconds ?? 12)),
+    batch_size: Math.min(50, Math.max(1, Number(patch.batch_size ?? prev.batch_size ?? 15))),
+    interval_seconds: Math.max(1, Number(patch.interval_seconds ?? prev.interval_seconds ?? 3)),
     batch_interval_hours: Math.max(
       1,
-      Number(patch.batch_interval_hours ?? prev.batch_interval_hours ?? 8)
+      Number(patch.batch_interval_hours ?? prev.batch_interval_hours ?? 6)
     ),
-    daily_cap: Math.min(150, Math.max(5, Number(patch.daily_cap ?? prev.daily_cap ?? 30))),
+    daily_cap: Math.min(200, Math.max(5, Number(patch.daily_cap ?? prev.daily_cap ?? 50))),
     updated_at: nowIso()
   };
   await activeAdapter.set(STORAGE_KEYS.SETTINGS, {
@@ -912,6 +913,37 @@ export async function saveSchedulerSettings(
     [uid]: next
   });
   return next;
+}
+
+export interface AutoStartTrigger {
+  id: string;
+  source_user_id: string;
+  requested_at: number;
+}
+
+export async function requestAutoStartUnfollow(sourceUserId: string): Promise<AutoStartTrigger> {
+  const trigger: AutoStartTrigger = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    source_user_id: String(sourceUserId || "").trim(),
+    requested_at: Date.now()
+  };
+  await activeAdapter.set(STORAGE_KEYS.AUTO_START_TRIGGER, trigger);
+  return trigger;
+}
+
+export async function consumeAutoStartUnfollow(
+  maxAgeMs = 120_000
+): Promise<AutoStartTrigger | null> {
+  const trigger = await activeAdapter.get<AutoStartTrigger | null>(
+    STORAGE_KEYS.AUTO_START_TRIGGER,
+    null
+  );
+  if (!trigger) return null;
+  await activeAdapter.remove(STORAGE_KEYS.AUTO_START_TRIGGER);
+  if (Date.now() - Number(trigger.requested_at || 0) > maxAgeMs) {
+    return null;
+  }
+  return trigger;
 }
 
 export async function loadAiSettings(): Promise<AiProviderSettings> {

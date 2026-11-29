@@ -11,10 +11,10 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
-  Clock,
   Download,
   ExternalLink,
   Play,
+  Rocket,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -39,9 +39,9 @@ import {
   loadDataset,
   loadSchedulerSettings,
   rebuildUnfollowQueue,
+  requestAutoStartUnfollow,
   restoreFullDatasetFromAccounts,
   saveAiTags,
-  saveProbeResults,
   saveReviewChanges,
   updateWhitelist
 } from "../shared/storage";
@@ -50,25 +50,22 @@ import {
   nowIso,
   normalizeCsvRowsToAccounts,
   parseCSV,
-  sleep,
   toCSV
 } from "../shared/utils";
 import {
   DEFAULT_FILTERS,
   filterAndSortAccounts,
   type FilterCriteria,
-  isAccountChecked,
-  MAX_PROBE_BATCH_SIZE,
   SMART_PRESET_RULES,
   type SmartPresetRule
 } from "../shared/smart-rules";
 import { runAiClassification } from "../shared/ai-classifier";
-import { runProfileProbe, TaskController } from "../shared/engines";
+import { TaskController } from "../shared/engines";
 import { buildDemoAccounts } from "../shared/demo-data";
 import { AccountCard } from "./components/AccountCard";
 import { AiSettingsModal } from "./components/AiSettingsModal";
 
-type WizardStep = 1 | 2 | 3 | 4;
+type WizardStep = 1 | 2 | 3;
 
 interface UndoSnapshot {
   label: string;
@@ -82,12 +79,14 @@ export function DashboardApp() {
   const stepInitializedRef = useRef(false);
 
   const [dailyCap, setDailyCap] = useState<number>(DEFAULT_SCHEDULER_SETTINGS.daily_cap);
+  const [intervalSec, setIntervalSec] = useState<number>(
+    DEFAULT_SCHEDULER_SETTINGS.interval_seconds
+  );
   const [availableCategories, setAvailableCategories] = useState<string[]>(() => [
     ...DEFAULT_AI_CATEGORIES
   ]);
   const [filters, setFilters] = useState<FilterCriteria>(DEFAULT_FILTERS);
   const deferredFilters = useDeferredValue(filters);
-  const [checkedFilter, setCheckedFilter] = useState<"all" | "checked" | "unchecked">("all");
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
 
   const [page, setPage] = useState(1);
@@ -95,13 +94,6 @@ export function DashboardApp() {
   const [undoStack, setUndoStack] = useState<UndoSnapshot | null>(null);
   const [toast, setToast] = useState<string>("");
 
-  // Step 2 Probe controls (capped at 200 per batch!)
-  const [probeBatchLimit, setProbeBatchLimit] = useState<number>(MAX_PROBE_BATCH_SIZE);
-  const [probeRunning, setProbeRunning] = useState(false);
-  const [probeProgress, setProbeProgress] = useState<ProgressUpdate | null>(null);
-  const probeCtrlRef = useRef<TaskController | null>(null);
-
-  // Optional AI Modal
   const [aiModalOpen, setAiModalOpen] = useState(false);
   const [aiRunning, setAiRunning] = useState(false);
   const [aiProgress, setAiProgress] = useState<ProgressUpdate | null>(null);
@@ -119,15 +111,15 @@ export function DashboardApp() {
     if (ds.source_user_id) {
       const sched = await loadSchedulerSettings(ds.source_user_id);
       setDailyCap(sched.daily_cap);
+      setIntervalSec(sched.interval_seconds);
     }
 
     if (!stepInitializedRef.current && ds.accounts.length > 0) {
       stepInitializedRef.current = true;
-      const unchecked = ds.accounts.filter((a) => !isAccountChecked(a)).length;
-      const toRemove = ds.accounts.filter((a) => a.review_status === "remove" && !a.whitelisted).length;
-      if (toRemove > 0) setStep(4);
-      else if (unchecked > 0) setStep(2);
-      else setStep(3);
+      const toRemove = ds.accounts.filter(
+        (a) => a.review_status === "remove" && !a.whitelisted
+      ).length;
+      setStep(toRemove > 0 ? 3 : 2);
     }
   }, []);
 
@@ -145,7 +137,6 @@ export function DashboardApp() {
     let mutuals = 0;
     let unprotectedMutuals = 0;
     let whitelisted = 0;
-    let checked = 0;
     let toRemove = 0;
     let done = 0;
     const categoryCounts = new Map<string, number>();
@@ -159,7 +150,6 @@ export function DashboardApp() {
         if (!acc.whitelisted) unprotectedMutuals += 1;
       }
       if (acc.whitelisted) whitelisted += 1;
-      if (isAccountChecked(acc)) checked += 1;
       if (acc.review_status === "remove" && !acc.whitelisted) toRemove += 1;
       if (acc.review_status === "done") done += 1;
       if (acc.ai_category) {
@@ -175,8 +165,6 @@ export function DashboardApp() {
       mutuals,
       unprotectedMutuals,
       whitelisted,
-      checked,
-      unchecked: Math.max(0, accounts.length - checked),
       toRemove,
       done,
       categories: Array.from(categoryCounts.entries())
@@ -188,12 +176,10 @@ export function DashboardApp() {
     [accounts, dailyCap]
   );
 
-  const filtered = useMemo(() => {
-    const base = filterAndSortAccounts(accounts, deferredFilters);
-    if (checkedFilter === "checked") return base.filter((a) => isAccountChecked(a));
-    if (checkedFilter === "unchecked") return base.filter((a) => !isAccountChecked(a));
-    return base;
-  }, [accounts, deferredFilters, checkedFilter]);
+  const filtered = useMemo(
+    () => filterAndSortAccounts(accounts, deferredFilters),
+    [accounts, deferredFilters]
+  );
 
   const ruleMatchCounts = useMemo(() => {
     const map: Record<string, number> = {};
@@ -214,61 +200,6 @@ export function DashboardApp() {
     () => accounts.filter((a) => a.review_status === "remove" && !a.whitelisted),
     [accounts]
   );
-
-  // Step 2: Run batch probe (max 200, skipping already-checked!) directly from Dashboard!
-  const handleStartBatchProbe = async () => {
-    if (!dataset.source_user_id || stats.unchecked === 0) return;
-    const ctrl = new TaskController();
-    probeCtrlRef.current = ctrl;
-    setProbeRunning(true);
-
-    const hasExtensionRuntime =
-      typeof chrome !== "undefined" && Boolean(chrome?.runtime?.sendMessage);
-
-    try {
-      await runProfileProbe({
-        sourceUserId: dataset.source_user_id,
-        limit: Math.min(MAX_PROBE_BATCH_SIZE, Math.max(1, probeBatchLimit)),
-        intervalMs: 1200,
-        concurrency: 5,
-        retryErrors: false,
-        controller: ctrl,
-        onProgress: setProbeProgress,
-        fetcher: async (screenName) => {
-          if (hasExtensionRuntime) {
-            const resp: any = await chrome.runtime.sendMessage({
-              type: "XFC_PROBE_PUBLIC_PROFILE",
-              screenName
-            });
-            return resp || { status: 0 };
-          }
-          // Standalone demo preview simulation
-          await sleep(300);
-          const iso = new Date(Date.now() - 5 * 86_400_000).toISOString();
-          return {
-            status: 200,
-            record: {
-              last_post_at: iso,
-              inactive_days: 5,
-              last_post_id: "1880000000000000000",
-              last_post_url: `https://x.com/${screenName}/status/1880000000000000000`,
-              data_status: "ok",
-              fetched_at: nowIso()
-            }
-          };
-        }
-      });
-      await reload();
-    } catch (err: any) {
-      setProbeProgress({
-        phase: "error",
-        message: err?.message || String(err)
-      });
-    } finally {
-      probeCtrlRef.current = null;
-      setProbeRunning(false);
-    }
-  };
 
   const handleReviewChange = useCallback(
     async (accountId: string, nextStatus: ReviewStatus) => {
@@ -352,7 +283,7 @@ export function DashboardApp() {
       matched.map((a) => ({ account_id: a.account_id, review_status: "remove" }))
     );
     const q = await rebuildUnfollowQueue(dataset.source_user_id);
-    showNotice(`已勾选 ${matched.length} 人加入待取关名单（当前共 ${q.queued} 人）。`);
+    showNotice(`已标记 ${matched.length} 人为取消关注（当前共 ${q.queued} 人）。`);
     await reload();
   };
 
@@ -366,7 +297,10 @@ export function DashboardApp() {
     if (candidates.length === 0) return;
 
     setUndoStack({
-      label: `批量标记 ${candidates.length} 人`,
+      label:
+        targetStatus === "remove"
+          ? `全部标记为取消关注 (${candidates.length}人)`
+          : `全部标记为保留 (${candidates.length}人)`,
       reviews: candidates.map((a) => ({
         account_id: a.account_id,
         review_status: a.review_status
@@ -377,7 +311,11 @@ export function DashboardApp() {
       candidates.map((a) => ({ account_id: a.account_id, review_status: targetStatus }))
     );
     await rebuildUnfollowQueue(dataset.source_user_id);
-    showNotice(`已批量更新当前筛选下的 ${candidates.length} 个账号。`);
+    showNotice(
+      targetStatus === "remove"
+        ? `已将当前筛选的 ${candidates.length} 个账号全部标记为取消关注！`
+        : `已将当前筛选的 ${candidates.length} 个账号全部标记为保留。`
+    );
     await reload();
   };
 
@@ -395,6 +333,25 @@ export function DashboardApp() {
     showNotice(`已撤销「${undoStack.label}」。`);
     setUndoStack(null);
     await reload();
+  };
+
+  // Jump to X AND automatically trigger immediate unfollow execution!
+  const handleJumpAndAutoExecute = async () => {
+    if (!dataset.source_user_id || stats.toRemove === 0) return;
+    await rebuildUnfollowQueue(dataset.source_user_id);
+
+    const hasChromeRuntime =
+      typeof chrome !== "undefined" && Boolean(chrome?.runtime?.sendMessage);
+
+    if (hasChromeRuntime) {
+      await chrome.runtime.sendMessage({
+        type: "XFC_LAUNCH_AND_RUN_UNFOLLOW",
+        sourceUserId: dataset.source_user_id
+      });
+    } else {
+      await requestAutoStartUnfollow(dataset.source_user_id);
+      window.open("https://x.com/following", "_blank", "noopener,noreferrer");
+    }
   };
 
   const handleExportCsv = () => {
@@ -435,7 +392,7 @@ export function DashboardApp() {
     stepInitializedRef.current = true;
     const demoAccounts = buildDemoAccounts("88482026");
     await restoreFullDatasetFromAccounts("88482026", demoAccounts);
-    showNotice("已载入 14 条演示账号（其中 12 条已检测、2 条未检测），请按上方步骤体验！");
+    showNotice("已载入 14 条高仿真演示账号，并自动完成 12 大领域分类！");
     setStep(2);
     await reload();
   };
@@ -489,28 +446,18 @@ export function DashboardApp() {
     },
     {
       num: 2,
-      title: "第二步：分批检测活跃度",
+      title: "第二步：按分类挑选账号",
       subtitle:
-        stats.total > 0
-          ? `已检测 ${stats.checked}/${stats.total}（每次≤200）`
-          : "自动跳过已检测",
-      done: stats.total > 0 && stats.unchecked === 0
-    },
-    {
-      num: 3,
-      title: "第三步：按分类挑选账号",
-      subtitle: stats.toRemove > 0 ? `已选 ${stats.toRemove} 人待取关` : "白名单保护 + 领域筛选",
+        stats.toRemove > 0 ? `已标记 ${stats.toRemove} 人取消关注` : "12 大领域分类筛选",
       done: stats.toRemove > 0
     },
     {
-      num: 4,
-      title: "第四步：安全分批取关",
-      subtitle: `24h 额度 ${quota.usedLast24h}/${dailyCap}`,
+      num: 3,
+      title: "第三步：自动执行取消关注",
+      subtitle: `间隔 ~${intervalSec} 秒 · 跳转即自动开跑`,
       done: stats.done > 0 && stats.toRemove === 0
     }
   ];
-
-  const checkedPercent = stats.total > 0 ? Math.round((stats.checked / stats.total) * 100) : 0;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -523,7 +470,7 @@ export function DashboardApp() {
             </div>
             <div>
               <h1 className="text-sm font-bold">X Follow Cleaner Pro</h1>
-              <p className="text-[11px] text-slate-500">四步引导式安全清理向导</p>
+              <p className="text-[11px] text-slate-500">三步极简关注清理向导</p>
             </div>
           </div>
 
@@ -566,8 +513,8 @@ export function DashboardApp() {
       </header>
 
       <main className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6 flex-1">
-        {/* Horizontal 4-Step Stepper */}
-        <nav aria-label="操作步骤" className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        {/* Horizontal 3-Step Stepper */}
+        <nav aria-label="操作步骤" className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           {stepsMeta.map((item) => {
             const active = step === item.num;
             return (
@@ -575,7 +522,7 @@ export function DashboardApp() {
                 key={item.num}
                 type="button"
                 onClick={() => setStep(item.num)}
-                className={`text-left rounded-2xl border p-3.5 transition cursor-pointer ${
+                className={`text-left rounded-2xl border p-4 transition cursor-pointer ${
                   active
                     ? "bg-slate-900 text-white border-slate-900 shadow-md"
                     : item.done
@@ -603,7 +550,7 @@ export function DashboardApp() {
                     {item.subtitle}
                   </span>
                 </div>
-                <div className="font-bold text-xs sm:text-sm mt-2">{item.title}</div>
+                <div className="font-bold text-sm mt-2">{item.title}</div>
               </button>
             );
           })}
@@ -633,7 +580,7 @@ export function DashboardApp() {
                 <div className="space-y-2 max-w-lg mx-auto">
                   <h2 className="text-xl font-bold">第一步：获取你的 X 关注列表</h2>
                   <p className="text-sm text-slate-500 leading-relaxed">
-                    不需要复制任何代码或配置参数。点击下方按钮打开你的 X「正在关注」页面，点右下角悬浮球即可自动平滑滚动收集全部关注人，并自动完成领域分类。
+                    不需要复制任何代码。点击下方按钮打开你的 X「正在关注」页面，点击右下角悬浮向导即可自动滚动收集全部关注人，并自动按简介归入 Web3、编程、创作者、投资、金融、八卦等 12 大分类。
                   </p>
                 </div>
 
@@ -644,7 +591,7 @@ export function DashboardApp() {
                     rel="noreferrer"
                     className="inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold shadow-sm transition"
                   >
-                    <span>打开 X 关注列表页自动采集</span>
+                    <span>打开 X 关注列表页采集</span>
                     <ExternalLink className="w-4 h-4" />
                   </a>
 
@@ -668,7 +615,7 @@ export function DashboardApp() {
                     已同步 {stats.total.toLocaleString("zh-CN")} 位关注账号
                   </h2>
                   <p className="text-sm text-slate-500">
-                    其中互相关注好友 <strong className="text-emerald-700">{stats.mutuals} 人</strong>，所有账号已自动打上 Web3、编程、创作者、投资、金融、八卦等领域分类。
+                    其中互相关注好友 <strong className="text-emerald-700">{stats.mutuals} 人</strong>，所有账号已自动完成 12 大领域分类。
                   </p>
                 </div>
 
@@ -678,7 +625,7 @@ export function DashboardApp() {
                     onClick={() => setStep(2)}
                     className="inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold shadow-sm transition cursor-pointer"
                   >
-                    <span>进入第二步：分批检测发推活跃度</span>
+                    <span>进入第二步：按分类挑选要取消关注的账号</span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
                   <a
@@ -696,135 +643,10 @@ export function DashboardApp() {
           </section>
         ) : null}
 
-        {/* ==================== STEP 2: BATCH PROBE (MAX 200, SKIP CHECKED) ==================== */}
+        {/* ==================== STEP 2: SIMPLE FILTER & SELECT ==================== */}
         {step === 2 ? (
-          <section className="rounded-3xl bg-white border border-slate-200 p-6 sm:p-8 space-y-6 shadow-xs">
-            <div className="space-y-1.5">
-              <span className="text-xs font-bold text-sky-600 uppercase tracking-wider">
-                STEP 2 · 免登录态安全检测
-              </span>
-              <h2 className="text-lg sm:text-xl font-bold">
-                第二步：分批检测最近发推时间（每次最多 200 个）
-              </h2>
-              <p className="text-xs sm:text-sm text-slate-500">
-                检测过的账号会自动打上 <strong className="text-emerald-700">「✓ 已检测」</strong> 标记，下次点击永远自动跳过、绝不重复请求；每次默认最多检测 200 个，安全不伤号。
-              </p>
-            </div>
-
-            {/* Checked vs Unchecked Counter Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="rounded-2xl bg-emerald-50/70 border border-emerald-200 p-4">
-                <div className="text-xs font-semibold text-emerald-800 flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4" />
-                  <span>已检测（已锁定跳过）</span>
-                </div>
-                <div className="text-2xl font-black text-emerald-700 mt-1">
-                  {stats.checked.toLocaleString("zh-CN")} <span className="text-sm font-normal">人</span>
-                </div>
-              </div>
-
-              <div className="rounded-2xl bg-amber-50/70 border border-amber-200 p-4">
-                <div className="text-xs font-semibold text-amber-800 flex items-center gap-1.5">
-                  <Clock className="w-4 h-4" />
-                  <span>未检测（待处理剩余）</span>
-                </div>
-                <div className="text-2xl font-black text-amber-700 mt-1">
-                  {stats.unchecked.toLocaleString("zh-CN")} <span className="text-sm font-normal">人</span>
-                </div>
-              </div>
-
-              <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4">
-                <div className="text-xs font-semibold text-slate-600">本批检测数量上限</div>
-                <div className="flex items-center gap-2 mt-1.5">
-                  <input
-                    type="number"
-                    min={10}
-                    max={MAX_PROBE_BATCH_SIZE}
-                    disabled={probeRunning}
-                    value={probeBatchLimit}
-                    onChange={(e) =>
-                      setProbeBatchLimit(
-                        Math.min(MAX_PROBE_BATCH_SIZE, Math.max(1, Number(e.target.value) || 200))
-                      )
-                    }
-                    className="w-24 px-3 py-1 rounded-xl border border-slate-300 bg-white font-bold text-base"
-                  />
-                  <span className="text-xs text-slate-500">人 / 批（最高 200）</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Progress Track */}
-            <div className="space-y-2">
-              <div className="flex justify-between text-xs font-medium text-slate-600">
-                <span>总检测覆盖率：{checkedPercent}%</span>
-                <span>
-                  {stats.checked} / {stats.total} 人已带检测标记
-                </span>
-              </div>
-              <div className="h-3 rounded-full bg-slate-100 overflow-hidden">
-                <div
-                  className="h-full bg-emerald-500 transition-all duration-300"
-                  style={{ width: `${checkedPercent}%` }}
-                />
-              </div>
-              {probeProgress ? (
-                <p className="text-xs text-slate-600 pt-1">{probeProgress.message}</p>
-              ) : null}
-            </div>
-
-            {/* Primary Action */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => setStep(1)}
-                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-600 cursor-pointer"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>上一步</span>
-              </button>
-
-              <div className="flex flex-wrap items-center gap-3">
-                {probeRunning ? (
-                  <button
-                    type="button"
-                    onClick={() => probeCtrlRef.current?.stop()}
-                    className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-bold cursor-pointer"
-                  >
-                    暂停本批检测（已测进度自动保留）
-                  </button>
-                ) : stats.unchecked > 0 ? (
-                  <button
-                    type="button"
-                    disabled={stats.total === 0}
-                    onClick={handleStartBatchProbe}
-                    className="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-bold shadow-xs cursor-pointer disabled:opacity-40"
-                  >
-                    开始检测下一批（{Math.min(probeBatchLimit, stats.unchecked)} 人）
-                  </button>
-                ) : null}
-
-                <button
-                  type="button"
-                  onClick={() => setStep(3)}
-                  className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold cursor-pointer"
-                >
-                  <span>
-                    {stats.unchecked === 0
-                      ? "全部检测完成，进入第三步筛选"
-                      : "进入第三步：先筛选已检测账号"}
-                  </span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          </section>
-        ) : null}
-
-        {/* ==================== STEP 3: SIMPLE FILTER & SELECT ==================== */}
-        {step === 3 ? (
           <section className="space-y-4 pb-20">
-            {/* 3A: One-click Mutual Friend Protection Banner */}
+            {/* Mutual Friend Protection Banner */}
             {stats.unprotectedMutuals > 0 ? (
               <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 text-xs sm:text-sm text-emerald-950">
@@ -844,17 +666,19 @@ export function DashboardApp() {
             ) : stats.whitelisted > 0 ? (
               <div className="rounded-xl bg-emerald-50/60 border border-emerald-200/80 px-4 py-2 text-xs text-emerald-800 flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                <span>已永久白名单锁定保护 {stats.whitelisted} 位账号，后续任何筛选或批量取关均不会误伤。</span>
+                <span>
+                  已永久白名单锁定保护 {stats.whitelisted} 位账号，后续任何全选或批量取消关注均不会误伤。
+                </span>
               </div>
             ) : null}
 
-            {/* 3B: Streamlined Selection Card */}
+            {/* Streamlined Selection Card */}
             <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4 shadow-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-base font-bold">第三步：挑选要清理的账号</h2>
+                  <h2 className="text-base font-bold">第二步：按分类或智能条件挑选账号</h2>
                   <p className="text-xs text-slate-500">
-                    用下方「一键智能勾选」或点击「领域分类胶囊」快速定位，点右侧「待取消」加入清理名单。
+                    点选下方「领域分类胶囊」或「快捷智能挑选」，可一键将筛选出的账号标记为取消关注。
                   </p>
                 </div>
                 {undoStack ? (
@@ -871,7 +695,7 @@ export function DashboardApp() {
 
               {/* 1-Click Smart Rules Row */}
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                <span className="text-xs text-slate-400 font-medium">一键勾选待取关：</span>
+                <span className="text-xs text-slate-400 font-medium">快捷挑选：</span>
                 {removeRules.map((rule) => {
                   const cnt = ruleMatchCounts[rule.id] || 0;
                   return (
@@ -891,7 +715,7 @@ export function DashboardApp() {
 
               {/* Clean Category Pills */}
               <div className="flex flex-wrap items-center gap-1.5 pt-3 border-t border-slate-100 text-xs">
-                <span className="text-slate-400 font-medium mr-1">按领域看：</span>
+                <span className="text-slate-400 font-medium mr-1">领域分类：</span>
                 <button
                   type="button"
                   onClick={() => {
@@ -945,30 +769,6 @@ export function DashboardApp() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                  {(
-                    [
-                      ["all", "全部"],
-                      ["checked", `✓ 已检测 (${stats.checked})`],
-                      ["unchecked", `⏳ 未检测 (${stats.unchecked})`]
-                    ] as const
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      onClick={() => {
-                        setCheckedFilter(val);
-                        setPage(1);
-                      }}
-                      className={`px-2.5 py-1.5 rounded-xl border font-medium cursor-pointer ${
-                        checkedFilter === val
-                          ? "bg-slate-900 text-white border-slate-900"
-                          : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-
                   <button
                     type="button"
                     onClick={() => {
@@ -984,7 +784,25 @@ export function DashboardApp() {
                         : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
                     }`}
                   >
-                    仅看未回关
+                    仅看对方未回关
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilters((p) => ({
+                        ...p,
+                        zeroPostsOnly: !p.zeroPostsOnly
+                      }));
+                      setPage(1);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-xl border font-medium cursor-pointer ${
+                      filters.zeroPostsOnly
+                        ? "bg-amber-600 text-white border-amber-600"
+                        : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                    }`}
+                  >
+                    仅看 0 推文空号
                   </button>
 
                   <button
@@ -993,31 +811,14 @@ export function DashboardApp() {
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 font-medium cursor-pointer"
                   >
                     <SlidersHorizontal className="w-3.5 h-3.5" />
-                    <span>{showAdvancedFilters ? "收起细分条件" : "更多筛选"}</span>
+                    <span>{showAdvancedFilters ? "收起更多条件" : "更多筛选"}</span>
                   </button>
                 </div>
               </div>
 
-              {/* Collapsible Advanced Filters (hidden by default to keep UI super clean!) */}
+              {/* Collapsible Advanced Filters */}
               {showAdvancedFilters ? (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-100 text-xs">
-                  <label className="space-y-1">
-                    <span className="text-slate-500">停更至少 (天)</span>
-                    <input
-                      type="number"
-                      min={0}
-                      value={filters.minInactive ?? ""}
-                      onChange={(e) => {
-                        setFilters((p) => ({
-                          ...p,
-                          minInactive: e.target.value === "" ? null : Number(e.target.value)
-                        }));
-                        setPage(1);
-                      }}
-                      placeholder="如 180"
-                      className="w-full px-3 py-1.5 rounded-xl border border-slate-200"
-                    />
-                  </label>
                   <label className="space-y-1">
                     <span className="text-slate-500">粉丝至多 (人)</span>
                     <input
@@ -1036,6 +837,24 @@ export function DashboardApp() {
                     />
                   </label>
                   <label className="space-y-1">
+                    <span className="text-slate-500">蓝标认证</span>
+                    <select
+                      value={filters.verifiedFilter}
+                      onChange={(e) => {
+                        setFilters((p) => ({
+                          ...p,
+                          verifiedFilter: e.target.value as FilterCriteria["verifiedFilter"]
+                        }));
+                        setPage(1);
+                      }}
+                      className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white"
+                    >
+                      <option value="all">全部</option>
+                      <option value="unverified">仅非蓝标</option>
+                      <option value="verified">仅蓝标认证</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1">
                     <span className="text-slate-500">标记状态</span>
                     <select
                       value={filters.reviewFilter}
@@ -1049,8 +868,8 @@ export function DashboardApp() {
                       className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white"
                     >
                       <option value="all">全部</option>
-                      <option value="undecided">未决定</option>
-                      <option value="remove">已选待取消</option>
+                      <option value="undecided">未标记</option>
+                      <option value="remove">已标记取消关注</option>
                       <option value="keep">保留</option>
                       <option value="done">已取关完成</option>
                     </select>
@@ -1068,17 +887,17 @@ export function DashboardApp() {
                       }}
                       className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white"
                     >
-                      <option value="inactive_desc">停更最久优先</option>
-                      <option value="inactive_asc">最近活跃优先</option>
-                      <option value="followers_asc">粉丝从少到多</option>
-                      <option value="followers_desc">粉丝从多到少</option>
+                      <option value="statuses_asc">总发推数：从少到多</option>
+                      <option value="followers_asc">粉丝数：从少到多</option>
+                      <option value="followers_desc">粉丝数：从多到少</option>
+                      <option value="name_asc">用户名 A → Z</option>
                     </select>
                   </label>
                 </div>
               ) : null}
             </div>
 
-            {/* Compact Result Header + Bulk Buttons */}
+            {/* Compact Result Header + Clear Bulk Action Labels */}
             <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs">
               <div className="flex items-center gap-2 text-slate-600">
                 <span>
@@ -1086,14 +905,13 @@ export function DashboardApp() {
                 </span>
                 {filters.aiCategory !== "all" ||
                 filters.query ||
-                checkedFilter !== "all" ||
+                filters.zeroPostsOnly ||
                 filters.relationship !== "all" ||
-                filters.minInactive != null ? (
+                filters.maxFollowers != null ? (
                   <button
                     type="button"
                     onClick={() => {
                       setFilters(DEFAULT_FILTERS);
-                      setCheckedFilter("all");
                       setPage(1);
                     }}
                     className="inline-flex items-center gap-1 text-sky-600 hover:text-sky-800 font-semibold cursor-pointer"
@@ -1109,16 +927,16 @@ export function DashboardApp() {
                   <button
                     type="button"
                     onClick={() => handleBulkCurrentList("keep")}
-                    className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium cursor-pointer"
+                    className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold cursor-pointer"
                   >
-                    当前结果全标保留
+                    全部标记为保留
                   </button>
                   <button
                     type="button"
                     onClick={() => handleBulkCurrentList("remove")}
-                    className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold cursor-pointer"
+                    className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold shadow-xs cursor-pointer"
                   >
-                    当前结果全标待取消
+                    全部标记为取消关注
                   </button>
                 </div>
               ) : null}
@@ -1173,37 +991,37 @@ export function DashboardApp() {
             {/* Floating Bottom Wizard Action Bar */}
             <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-20 w-[min(92vw,720px)] rounded-2xl bg-slate-900 text-white px-5 py-3.5 shadow-2xl flex flex-wrap items-center justify-between gap-3">
               <div className="text-xs sm:text-sm">
-                已选定 <strong className="text-rose-400 text-base">{stats.toRemove}</strong> 人待取消关注
+                已标记 <strong className="text-rose-400 text-base">{stats.toRemove}</strong> 人取消关注
                 <span className="text-slate-400 ml-2">（白名单保护 {stats.whitelisted} 人）</span>
               </div>
               <button
                 type="button"
-                onClick={() => setStep(4)}
+                onClick={() => setStep(3)}
                 className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 text-xs sm:text-sm font-bold cursor-pointer"
               >
-                <span>下一步：安全执行取关</span>
+                <span>下一步：自动执行取消关注</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </div>
           </section>
         ) : null}
 
-        {/* ==================== STEP 4: SAFE UNFOLLOW EXECUTION ==================== */}
-        {step === 4 ? (
+        {/* ==================== STEP 3: ONE-CLICK JUMP & AUTO-EXECUTE ==================== */}
+        {step === 3 ? (
           <section className="rounded-3xl bg-white border border-slate-200 p-6 sm:p-8 space-y-6 shadow-xs">
             <div className="space-y-1.5">
               <span className="text-xs font-bold text-emerald-600 uppercase tracking-wider">
-                STEP 4 · 原生拟人点击防封护航
+                STEP 3 · 跳转即自动开始执行
               </span>
-              <h2 className="text-lg sm:text-xl font-bold">第四步：前往 X 安全分批执行取关</h2>
+              <h2 className="text-lg sm:text-xl font-bold">第三步：自动分批取消关注</h2>
               <p className="text-xs sm:text-sm text-slate-500">
-                你的待取关名单已实时保存在浏览器扩展中。为了模拟真人手点防止风控，每天默认最多取关 {dailyCap} 人，每批慢慢清理最稳妥。
+                点击下方红色主按钮后，将自动切到 X 页面、自动展开向导并<strong>立即开始自动取消关注</strong>（无需再手动点第二次），每人间隔约 {intervalSec} 秒。
               </p>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="rounded-2xl bg-rose-50/70 border border-rose-200 p-4">
-                <div className="text-xs font-semibold text-rose-800">待执行取关队列</div>
+                <div className="text-xs font-semibold text-rose-800">已标记取消关注</div>
                 <div className="text-2xl font-black text-rose-600 mt-1">
                   {stats.toRemove} <span className="text-sm font-normal">人</span>
                 </div>
@@ -1225,10 +1043,10 @@ export function DashboardApp() {
             {removeQueuePreview.length > 0 ? (
               <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 space-y-2">
                 <div className="text-xs font-bold text-slate-700">
-                  即将清理名单预览（前 {Math.min(12, removeQueuePreview.length)} 位）：
+                  即将取消关注名单预览（前 {Math.min(15, removeQueuePreview.length)} 位）：
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {removeQueuePreview.slice(0, 12).map((acc) => (
+                  {removeQueuePreview.slice(0, 15).map((acc) => (
                     <span
                       key={acc.account_id}
                       className="px-2.5 py-1 rounded-full bg-white border border-slate-200 text-xs text-slate-700"
@@ -1236,7 +1054,7 @@ export function DashboardApp() {
                       @{acc.screen_name}
                     </span>
                   ))}
-                  {removeQueuePreview.length > 12 ? (
+                  {removeQueuePreview.length > 15 ? (
                     <span className="px-2.5 py-1 text-xs text-slate-400">
                       …共 {removeQueuePreview.length} 人
                     </span>
@@ -1245,18 +1063,18 @@ export function DashboardApp() {
               </div>
             ) : (
               <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-900">
-                当前待取关名单为空，请先返回「第三步」勾选需要取消关注的账号。
+                当前还没有标记要取消关注的账号，请先返回「第二步」勾选。
               </div>
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
               <button
                 type="button"
-                onClick={() => setStep(3)}
+                onClick={() => setStep(2)}
                 className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-600 cursor-pointer"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
-                <span>返回第三步调整名单</span>
+                <span>返回第二步调整名单</span>
               </button>
 
               <div className="flex flex-wrap items-center gap-3">
@@ -1266,18 +1084,22 @@ export function DashboardApp() {
                   className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
-                  <span>保存 CSV 进度备份</span>
+                  <span>保存 CSV 备份</span>
                 </button>
 
-                <a
-                  href="https://x.com/following"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold shadow-sm transition"
+                <button
+                  type="button"
+                  disabled={stats.toRemove === 0 || quota.exhausted}
+                  onClick={handleJumpAndAutoExecute}
+                  className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold shadow-sm transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
-                  <span>打开 X 页面启动安全取关</span>
-                  <ExternalLink className="w-4 h-4" />
-                </a>
+                  <Rocket className="w-4 h-4" />
+                  <span>
+                    {quota.exhausted
+                      ? "今日 24h 安全额度已满"
+                      : "前往 X 并自动开始取消关注"}
+                  </span>
+                </button>
               </div>
             </div>
           </section>

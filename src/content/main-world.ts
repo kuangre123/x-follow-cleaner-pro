@@ -64,7 +64,7 @@ function emitToIsolated(type: string, payload: unknown): void {
  */
 async function simulateHumanClick(element: HTMLElement): Promise<void> {
   element.scrollIntoView({ behavior: "smooth", block: "center" });
-  await waitMs(280 + Math.floor(Math.random() * 280));
+  await waitMs(120 + Math.floor(Math.random() * 130));
 
   const rect = element.getBoundingClientRect();
   const clientX =
@@ -84,10 +84,10 @@ async function simulateHumanClick(element: HTMLElement): Promise<void> {
 
   element.dispatchEvent(new PointerEvent("pointerover", eventInit));
   element.dispatchEvent(new MouseEvent("mouseover", eventInit));
-  await waitMs(40 + Math.floor(Math.random() * 70));
+  await waitMs(25 + Math.floor(Math.random() * 35));
   element.dispatchEvent(new PointerEvent("pointerdown", { ...eventInit, buttons: 1 }));
   element.dispatchEvent(new MouseEvent("mousedown", { ...eventInit, buttons: 1 }));
-  await waitMs(55 + Math.floor(Math.random() * 95));
+  await waitMs(35 + Math.floor(Math.random() * 45));
   element.dispatchEvent(new PointerEvent("pointerup", eventInit));
   element.dispatchEvent(new MouseEvent("mouseup", eventInit));
   element.click();
