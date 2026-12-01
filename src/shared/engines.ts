@@ -309,7 +309,7 @@ export async function runFollowingExport(options: {
         current: dataset.accounts.length
       });
 
-      const resp = await rpc.fetchFollowingPage({
+      let resp = await rpc.fetchFollowingPage({
         endpoint: template.endpoint,
         variables,
         features: template.features,
@@ -317,12 +317,40 @@ export async function runFollowingExport(options: {
         headers: template.headers
       });
 
+      // A reused one-time x-client-transaction-id is often rejected with 404/400/403.
+      // Retry once without it before giving up.
+      if (
+        !resp.ok &&
+        [400, 403, 404].includes(resp.status) &&
+        template.headers?.["x-client-transaction-id"]
+      ) {
+        const { ["x-client-transaction-id"]: _drop, ...headersWithoutTx } = template.headers;
+        resp = await rpc.fetchFollowingPage({
+          endpoint: template.endpoint,
+          variables,
+          features: template.features,
+          field_toggles: template.field_toggles,
+          headers: headersWithoutTx
+        });
+      }
+
       if (resp.status === 429) {
         await appendLog("warn", logScope, "触发 429 频率限制，已保存精确断点游标。", sourceUserId);
         throw new Error("X 接口返回 429 限流，已锁定当前断点位置，稍后点继续将直接从此处接着采！");
       }
       if (!resp.ok) {
-        throw new Error(`${listLabel}请求失败 (HTTP ${resp.status})：请刷新一次对应页面重新捕获接口后再试`);
+        await appendLog(
+          "warn",
+          logScope,
+          `${listLabel}接口翻页被 X 拒绝 (HTTP ${resp.status})，需改用页面滚动采集。`,
+          sourceUserId
+        );
+        const rejectErr: any = new Error(
+          `${listLabel}接口翻页被 X 拒绝 (HTTP ${resp.status})`
+        );
+        rejectErr.code = "GRAPHQL_REJECTED";
+        rejectErr.status = resp.status;
+        throw rejectErr;
       }
 
       const incoming = extractUsersFromFollowingPayload(resp.data);

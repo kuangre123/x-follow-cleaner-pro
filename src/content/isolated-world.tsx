@@ -125,6 +125,7 @@ function FloatingPanelApp() {
   const exportCtrlRef = useRef<TaskController | null>(null);
   const unfollowCtrlRef = useRef<TaskController | null>(null);
   const checkingAutoRef = useRef(false);
+  const apiRejectedScopesRef = useRef<Set<ListScope>>(new Set());
 
   const isFollowers = scope === "followers";
   const actionLabel = isFollowers ? "移除粉丝" : "取消关注";
@@ -432,7 +433,10 @@ function FloatingPanelApp() {
         await resetFollowingProgress(dataset.source_user_id, runScope);
       }
 
-      if (scheduler.export_method === "passive_scroll") {
+      if (
+        scheduler.export_method === "passive_scroll" ||
+        apiRejectedScopesRef.current.has(runScope)
+      ) {
         await runPassiveScrollExport({
           scope: runScope,
           rpc,
@@ -470,14 +474,31 @@ function FloatingPanelApp() {
         );
       }
 
-      await runFollowingExport({
-        scope: runScope,
-        template: tpl,
-        rpc,
-        controller: ctrl,
-        forceRestart,
-        onProgress: setExportProgress
-      });
+      try {
+        await runFollowingExport({
+          scope: runScope,
+          template: tpl,
+          rpc,
+          controller: ctrl,
+          forceRestart,
+          onProgress: setExportProgress
+        });
+      } catch (apiErr: any) {
+        if (apiErr?.code !== "GRAPHQL_REJECTED" || ctrl.stopRequested) throw apiErr;
+        // X rejected synthetic pagination (one-time transaction signature).
+        // Seamlessly fall back to letting X's own page load the list while we passively capture it.
+        apiRejectedScopesRef.current.add(runScope);
+        setExportProgress({
+          phase: "request",
+          message: `X 拒绝了接口翻页 (HTTP ${apiErr.status})，已自动切换为「页面滚动采集」：由 X 页面自己加载${runScope === "followers" ? "粉丝" : "关注"}，插件静默接收，已采的人不会重复计算…`
+        });
+        await runPassiveScrollExport({
+          scope: runScope,
+          rpc,
+          controller: ctrl,
+          onProgress: setExportProgress
+        });
+      }
     } catch (err: any) {
       setExportProgress({ phase: "error", message: err?.message || String(err) });
     } finally {

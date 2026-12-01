@@ -13,6 +13,7 @@ import {
   BarChart3,
   Check,
   CheckCircle2,
+  Coffee,
   Download,
   ExternalLink,
   Play,
@@ -829,6 +830,54 @@ export function DashboardApp() {
           </section>
         ) : null}
 
+        {step === 1 ? (
+          <section className="rounded-3xl bg-white border border-slate-200 p-6 sm:p-7 shadow-xs">
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-6">
+              <div className="space-y-3 text-center sm:text-left max-w-lg">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold">
+                  <Coffee className="w-3.5 h-3.5" />
+                  <span>免费开源 · 欢迎关注 & 打赏支持</span>
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-base font-bold text-slate-900">
+                    作者 X 主页：@CrazyAIAgent
+                  </h3>
+                  <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
+                    本插件 100% 本地运行、完全免费。如果帮你省下了大量整理关注和清理僵尸粉的时间，欢迎关注我的推特交流，或右侧微信扫码请我喝杯咖啡 ☕
+                  </p>
+                </div>
+                <div className="pt-1 flex flex-wrap items-center justify-center sm:justify-start gap-2.5">
+                  <a
+                    href="https://x.com/CrazyAIAgent"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-xs transition"
+                  >
+                    <span>关注推特 @CrazyAIAgent</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                  <span className="text-[11px] text-slate-400">
+                    https://x.com/CrazyAIAgent
+                  </span>
+                </div>
+              </div>
+
+              <div className="shrink-0 flex flex-col items-center gap-1.5">
+                <div className="p-2 rounded-2xl bg-emerald-50/70 border border-emerald-200 shadow-xs">
+                  <img
+                    src="./wechat-tip.jpg"
+                    alt="微信赞赏收款码"
+                    className="w-36 sm:w-40 rounded-xl object-contain bg-white"
+                  />
+                </div>
+                <span className="text-[11px] font-medium text-slate-500">
+                  微信扫码赞赏支持
+                </span>
+              </div>
+            </div>
+          </section>
+        ) : null}
+
         {/* ==================== STEP 2: ANALYZE, FILTER & SELECT ==================== */}
         {step === 2 ? (
           <section className="space-y-4 pb-20">
@@ -1459,7 +1508,18 @@ export function DashboardApp() {
 
       <footer className="border-t border-slate-200 bg-white py-3.5 px-6 mt-8">
         <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
-          <span>X Follow Cleaner Pro · 数据 100% 存储于当前浏览器本地</span>
+          <div className="flex flex-wrap items-center gap-3">
+            <span>X Follow Cleaner Pro · 数据 100% 存储于当前浏览器本地</span>
+            <a
+              href="https://x.com/CrazyAIAgent"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-900 font-medium"
+            >
+              <span>作者 X：@CrazyAIAgent</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
           {dataset.source_user_id ? (
             <button
               type="button"
