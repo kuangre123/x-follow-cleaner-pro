@@ -902,16 +902,8 @@ function FloatingPanelApp() {
                   <div style={{ opacity: 0.85 }}>
                     {t(
                       locale,
-                      `每人间隔约 ${scheduler.interval_seconds} 秒 · ${
-                        isFollowers
-                          ? "移除粉丝不会通知对方，亦不会将其留在拉黑列表。"
-                          : "请保持当前 X 页面打开即可连续完成。"
-                      }`,
-                      `~${scheduler.interval_seconds}s per account · ${
-                        isFollowers
-                          ? "Removed followers are not notified or left blocked."
-                          : "Keep this X tab open until complete."
-                      }`
+                      `🎲 非周期随机间隔（约 ${(scheduler.interval_seconds * 0.65).toFixed(1)}～${(scheduler.interval_seconds * 3.5).toFixed(0)} 秒${scheduler.coffee_break ? " + 每 7~13 人随机停顿" : ""}）`,
+                      `🎲 Random pacing (~${(scheduler.interval_seconds * 0.65).toFixed(1)}–${(scheduler.interval_seconds * 3.5).toFixed(0)}s${scheduler.coffee_break ? " + random pauses" : ""})`
                     )}
                   </div>
                 </div>
@@ -966,8 +958,8 @@ function FloatingPanelApp() {
                   <summary>
                     {t(
                       locale,
-                      `调节速度与单批人数（当前间隔 ${scheduler.interval_seconds} 秒）`,
-                      `Speed & Batch Settings (~${scheduler.interval_seconds}s delay)`
+                      `调节防风控速度与单批人数（基准 ${scheduler.interval_seconds} 秒 · 已开随机抖动）`,
+                      `Anti-Ban Pacing & Batch Size (base ${scheduler.interval_seconds}s)`
                     )}
                   </summary>
                   <div className="xfc-row">
@@ -985,7 +977,7 @@ function FloatingPanelApp() {
                       />
                     </label>
                     <label className="xfc-field">
-                      <span>{t(locale, "间隔(秒)", "Delay (s)")}</span>
+                      <span>{t(locale, "基准间隔(秒)", "Base delay(s)")}</span>
                       <input
                         type="number"
                         min={1}
@@ -993,7 +985,7 @@ function FloatingPanelApp() {
                         disabled={unfollowRunning}
                         value={scheduler.interval_seconds}
                         onChange={(e) =>
-                          void patchScheduler({ interval_seconds: Number(e.target.value) || 2.5 })
+                          void patchScheduler({ interval_seconds: Number(e.target.value) || 3.5 })
                         }
                       />
                     </label>
@@ -1011,6 +1003,33 @@ function FloatingPanelApp() {
                       />
                     </label>
                   </div>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      marginTop: 8,
+                      fontSize: 11,
+                      color: "#334155",
+                      cursor: "pointer"
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={unfollowRunning}
+                      checked={scheduler.coffee_break}
+                      onChange={(e) =>
+                        void patchScheduler({ coffee_break: e.target.checked })
+                      }
+                    />
+                    <span>
+                      {t(
+                        locale,
+                        "每 7~13 人随机防风控停顿 12~26 秒（推荐开启）",
+                        "Random 12–26s anti-bot pause every 7–13 accounts"
+                      )}
+                    </span>
+                  </label>
                   {!isFollowers ? (
                     <div className="xfc-pill-group" style={{ marginTop: 8 }}>
                       <label

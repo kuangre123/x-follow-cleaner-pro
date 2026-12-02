@@ -1074,10 +1074,10 @@ export async function runUnfollowBatch(options: {
           await controller.waitInterruptible(restMs);
         } else {
           const waitDelay = computeHumanizedDelayMs(baseIntervalSeconds, humanJitter);
-          if (humanJitter && waitDelay >= 4000) {
+          if (humanJitter && waitDelay >= 2200) {
             onProgress?.({
               phase: "progress",
-              message: `⏳ 拟人随机间隔等待 ${(waitDelay / 1000).toFixed(1)} 秒后处理下一位…`,
+              message: `🎲 拟人随机间隔 ${(waitDelay / 1000).toFixed(1)} 秒后处理下一位…`,
               current: Object.keys(checkpoint.results).length,
               total: targets.length
             });

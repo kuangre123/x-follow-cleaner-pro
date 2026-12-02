@@ -514,6 +514,9 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
     const jitterSample = computeHumanizedDelayMs(3, true, () => 0.5);
     expect(jitterSample).toBeGreaterThanOrEqual(2500);
     expect(jitterSample).toBeLessThanOrEqual(4000);
+    // Heavy-tail regime (roll >= 0.88) produces visibly longer human pause
+    const tailSample = computeHumanizedDelayMs(3.5, true, () => 0.92);
+    expect(tailSample).toBeGreaterThan(8000);
 
     await requestAutoStartUnfollow("666001");
     const firstConsume = await consumeAutoStartUnfollow();

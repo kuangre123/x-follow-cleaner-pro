@@ -661,8 +661,8 @@ export function DashboardApp() {
         : t(locale, "第三步：自动执行取消关注", "Step 3: Auto Unfollow"),
       subtitle: t(
         locale,
-        `间隔 ~${intervalSec} 秒 · 跳转即自动开跑`,
-        `~${intervalSec}s delay · Auto-starts on X`
+        `随机拟人间隔 ~${(intervalSec * 0.65).toFixed(1)}–${(intervalSec * 3).toFixed(0)} 秒 · 自动停顿防风控`,
+        `Random ~${(intervalSec * 0.65).toFixed(1)}–${(intervalSec * 3).toFixed(0)}s + anti-bot pauses`
       ),
       done: stats.done > 0 && stats.toRemove === 0
     }
@@ -1710,14 +1710,15 @@ export function DashboardApp() {
                 {locale === "en" ? (
                   <>
                     Clicking the red button switches to X, opens the floating wizard, and{" "}
-                    <strong>starts automatically</strong> (~{intervalSec}s per account).
+                    <strong>starts automatically</strong> with non-periodic human delays (~
+                    {(intervalSec * 0.65).toFixed(1)}–{(intervalSec * 3.5).toFixed(0)}s) plus random 12–26s reading pauses every 7–13 accounts.
                     {isFollowers ? " Removed followers are not notified." : ""}
                   </>
                 ) : (
                   <>
                     点击下方红色主按钮后，将自动切到 X 页面、自动展开向导并
                     <strong>立即开始自动{actionLabel}</strong>
-                    （无需再手动点第二次），每人间隔约 {intervalSec} 秒。
+                    。采用<strong>非周期三段随机拟人间隔</strong>（约 {(intervalSec * 0.65).toFixed(1)}～{(intervalSec * 3.5).toFixed(0)} 秒，每 7～13 人额外随机停顿 12～26 秒），避免固定频率触发风控。
                     {isFollowers ? " 移除粉丝不会向对方发送任何通知。" : ""}
                   </>
                 )}

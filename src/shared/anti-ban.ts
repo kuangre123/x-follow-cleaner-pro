@@ -54,9 +54,9 @@ export function computeRolling24hQuota(
 }
 
 /**
- * Generates an asymmetric, non-periodic human-like interval around baseSeconds.
- * Uses sum of two uniform random variables (triangular/pseudo-Gaussian distribution)
- * plus occasional longer tail so consecutive delays never look like a fixed timer.
+ * Generates an asymmetric, non-periodic heavy-tailed human-like interval around baseSeconds.
+ * Mixes 3 behavioral regimes (quick click, bio skim, distraction tail) + sub-second noise
+ * so consecutive delays never form a detectable periodic metronome.
  */
 export function computeHumanizedDelayMs(
   baseSeconds: number,
@@ -66,24 +66,34 @@ export function computeHumanizedDelayMs(
   const baseMs = Math.max(1000, baseSeconds * 1000);
   if (!enableJitter) return baseMs;
 
-  // Brisk, natural jitter in [0.85x, 1.25x] around baseSeconds (e.g. 3s -> ~2.6s to 3.8s)
-  const tri = (rng() + rng()) / 2;
-  const factor = 0.85 + tri * 0.4;
-  const msNoise = Math.floor(rng() * 180);
+  const regimeRoll = rng();
+  let factor: number;
+  if (regimeRoll < 0.6) {
+    // 60%: brisk natural clicks in [0.65x, 1.35x] (triangular center at 1.0x)
+    const tri = (rng() + rng()) / 2;
+    factor = 0.65 + tri * 0.7;
+  } else if (regimeRoll < 0.88) {
+    // 28%: reading bio / scrolling pause in [1.35x, 2.30x]
+    factor = 1.35 + rng() * 0.95;
+  } else {
+    // 12%: occasional distraction / hesitation tail in [2.30x, 3.80x]
+    factor = 2.3 + rng() * 1.5;
+  }
 
-  return Math.round(baseMs * factor + msNoise);
+  const msNoise = Math.floor(rng() * 420);
+  return Math.max(1500, Math.round(baseMs * factor + msNoise));
 }
 
 /**
- * Determines the next randomized item count (8..12) before taking a short reading pause,
- * and computes a 10..18s pause duration when coffee_break is enabled.
+ * Determines the next randomized item count (7..13) before taking a short reading pause,
+ * and computes a 12..26s pause duration when coffee_break is enabled.
  */
 export function nextCoffeeBreakThreshold(rng: () => number = Math.random): number {
-  return 8 + Math.floor(rng() * 5);
+  return 7 + Math.floor(rng() * 7);
 }
 
 export function computeCoffeeBreakMs(rng: () => number = Math.random): number {
-  return Math.round(10_000 + rng() * 8_000);
+  return Math.round(12_000 + rng() * 14_000);
 }
 
 export type RiskLevel = "low" | "medium" | "high";
