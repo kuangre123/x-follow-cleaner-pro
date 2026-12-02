@@ -9,11 +9,13 @@ import {
 } from "lucide-react";
 import type { ListScope, MergedAccount, ReviewStatus } from "../../shared/types";
 import { isMutualForScope, isSuspectedBotFollower } from "../../shared/smart-rules";
+import { localizeCategory, t, type Locale } from "../../shared/i18n";
 import { formatCompactNumber } from "../../shared/utils";
 
 interface AccountCardProps {
   account: MergedAccount;
   scope?: ListScope;
+  locale?: Locale;
   availableCategories: string[];
   onReviewChange: (accountId: string, nextStatus: ReviewStatus) => void;
   onToggleWhitelist: (accountId: string, nextWhitelisted: boolean) => void;
@@ -23,6 +25,7 @@ interface AccountCardProps {
 export const AccountCard = memo(function AccountCard({
   account,
   scope = "following",
+  locale = "zh",
   availableCategories,
   onReviewChange,
   onToggleWhitelist,
@@ -84,28 +87,36 @@ export const AccountCard = memo(function AccountCard({
                 {account.name || account.screen_name}
               </a>
               {account.is_blue_verified ? (
-                <BadgeCheck className="w-4 h-4 text-sky-500 shrink-0" aria-label="已认证" />
+                <BadgeCheck
+                  className="w-4 h-4 text-sky-500 shrink-0"
+                  aria-label={t(locale, "已认证", "Verified")}
+                />
               ) : null}
               {account.protected ? (
-                <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-label="锁推保护" />
+                <Lock
+                  className="w-3.5 h-3.5 text-amber-600 shrink-0"
+                  aria-label={t(locale, "锁推保护", "Protected")}
+                />
               ) : null}
               <span className="text-xs text-slate-500 truncate">@{account.screen_name}</span>
 
               {/* Mutual vs One-way pill */}
               {isMutual ? (
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">
-                  互相关注
+                  {t(locale, "互相关注", "Mutual")}
                 </span>
               ) : (
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600">
-                  {isFollowers ? "纯粉丝·未回关" : "单向关注"}
+                  {isFollowers
+                    ? t(locale, "纯粉丝·未回关", "Follower only")
+                    : t(locale, "单向关注", "One-way")}
                 </span>
               )}
 
               {suspectedBot ? (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-orange-100 text-orange-800 border border-orange-200">
                   <AlertTriangle className="w-3 h-3 shrink-0" />
-                  <span>疑似僵尸粉</span>
+                  <span>{t(locale, "疑似僵尸粉", "Suspected Bot")}</span>
                 </span>
               ) : null}
 
@@ -113,8 +124,8 @@ export const AccountCard = memo(function AccountCard({
               <label
                 title={
                   account.ai_reason
-                    ? `${account.ai_reason}（点击可手动修改分类）`
-                    : "点击可修改领域分类"
+                    ? `${account.ai_reason} (${t(locale, "点击可手动修改分类", "Click to edit category")})`
+                    : t(locale, "点击可修改领域分类", "Click to change category")
                 }
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-violet-100 hover:bg-violet-200/80 text-violet-900 border border-violet-200 cursor-pointer transition"
               >
@@ -122,13 +133,15 @@ export const AccountCard = memo(function AccountCard({
                 <select
                   value={account.ai_category || ""}
                   onChange={(e) => onCategoryChange(account.account_id, e.target.value)}
-                  aria-label="修改账号领域分类"
+                  aria-label={t(locale, "修改账号领域分类", "Change account category")}
                   className="bg-transparent border-0 outline-none cursor-pointer text-[11px] font-semibold text-violet-900 pr-0.5"
                 >
-                  {!account.ai_category ? <option value="">未分类</option> : null}
+                  {!account.ai_category ? (
+                    <option value="">{t(locale, "未分类", "Uncategorized")}</option>
+                  ) : null}
                   {categoryOptions.map((cat) => (
                     <option key={cat} value={cat}>
-                      {cat}
+                      {localizeCategory(cat, locale)}
                     </option>
                   ))}
                 </select>
@@ -136,7 +149,7 @@ export const AccountCard = memo(function AccountCard({
 
               {account.statuses_count === 0 ? (
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
-                  0 推文空号
+                  {t(locale, "0 推文空号", "0 Posts")}
                 </span>
               ) : null}
             </div>
@@ -146,12 +159,15 @@ export const AccountCard = memo(function AccountCard({
                 {account.bio}
               </p>
             ) : (
-              <p className="text-xs text-slate-400 italic">暂无个人简介</p>
+              <p className="text-xs text-slate-400 italic">
+                {t(locale, "暂无个人简介", "No bio")}
+              </p>
             )}
 
             {account.unfollow_error ? (
               <p className="text-[11px] text-rose-600 font-medium">
-                上次执行记录：{account.unfollow_error}
+                {t(locale, "上次执行记录：", "Last attempt: ")}
+                {account.unfollow_error}
               </p>
             ) : null}
           </div>
@@ -160,20 +176,27 @@ export const AccountCard = memo(function AccountCard({
         {/* Middle: Followers / Following / Tweet Count */}
         <div className="flex items-center gap-5 text-xs shrink-0 border-t lg:border-t-0 pt-2.5 lg:pt-0 border-slate-100">
           <div className="min-w-[88px]">
-            <div className="text-[11px] text-slate-400">粉丝 / 关注</div>
+            <div className="text-[11px] text-slate-400">
+              {t(locale, "粉丝 / 关注", "Followers / Following")}
+            </div>
             <div className="font-bold text-slate-900 mt-0.5">
               {formatCompactNumber(account.followers_count)}
             </div>
             <div className="text-[11px] text-slate-500">
-              关注 {formatCompactNumber(account.following_count)}
+              {t(locale, "关注 ", "Following ")}
+              {formatCompactNumber(account.following_count)}
             </div>
           </div>
 
           <div className="min-w-[76px]">
-            <div className="text-[11px] text-slate-400">总发推数</div>
+            <div className="text-[11px] text-slate-400">
+              {t(locale, "总发推数", "Posts")}
+            </div>
             <div className="font-bold text-slate-900 mt-0.5">
               {account.statuses_count != null
-                ? `${formatCompactNumber(account.statuses_count)} 条`
+                ? locale === "en"
+                  ? formatCompactNumber(account.statuses_count)
+                  : `${formatCompactNumber(account.statuses_count)} 条`
                 : "—"}
             </div>
           </div>
@@ -187,8 +210,8 @@ export const AccountCard = memo(function AccountCard({
             onClick={() => onToggleWhitelist(account.account_id, !account.whitelisted)}
             title={
               account.whitelisted
-                ? "已在永久白名单中（点击移出白名单）"
-                : "加入永久白名单（永不误删）"
+                ? t(locale, "已在永久白名单中（点击移出白名单）", "Whitelisted (click to remove)")
+                : t(locale, "加入永久白名单（永不误删）", "Add to permanent whitelist")
             }
             className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
               account.whitelisted
@@ -199,12 +222,12 @@ export const AccountCard = memo(function AccountCard({
             {account.whitelisted ? (
               <>
                 <ShieldCheck className="w-3.5 h-3.5" />
-                <span>白名单保护中</span>
+                <span>{t(locale, "白名单保护中", "Whitelisted")}</span>
               </>
             ) : (
               <>
                 <Shield className="w-3.5 h-3.5" />
-                <span>白名单</span>
+                <span>{t(locale, "白名单", "Whitelist")}</span>
               </>
             )}
           </button>
@@ -212,9 +235,19 @@ export const AccountCard = memo(function AccountCard({
           <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5">
             {(
               [
-                ["keep", "保留"],
-                ["remove", isFollowers ? "移除粉丝" : "取消关注"],
-                ["done", isFollowers ? "已移除" : "已取关"]
+                ["keep", t(locale, "保留", "Keep")],
+                [
+                  "remove",
+                  isFollowers
+                    ? t(locale, "移除粉丝", "Remove")
+                    : t(locale, "取消关注", "Unfollow")
+                ],
+                [
+                  "done",
+                  isFollowers
+                    ? t(locale, "已移除", "Removed")
+                    : t(locale, "已取关", "Done")
+                ]
               ] as const
             ).map(([val, label]) => {
               const active = account.review_status === val;
@@ -233,9 +266,17 @@ export const AccountCard = memo(function AccountCard({
                   disabled={isProcessed || blockedByWhitelist}
                   title={
                     blockedByWhitelist
-                      ? `永久白名单账号不可标记为${isFollowers ? "移除粉丝" : "取消关注"}`
+                      ? t(
+                          locale,
+                          `永久白名单账号不可标记为${isFollowers ? "移除粉丝" : "取消关注"}`,
+                          "Whitelisted accounts cannot be marked for removal"
+                        )
                       : isProcessed
-                        ? "已完成处理的历史记录不可修改"
+                        ? t(
+                            locale,
+                            "已完成处理的历史记录不可修改",
+                            "Already processed"
+                          )
                         : undefined
                   }
                   onClick={() =>

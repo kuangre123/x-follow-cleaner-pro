@@ -21,6 +21,7 @@ import {
   classifyAccountWithHeuristics,
   DEFAULT_AI_CATEGORIES as PRESET_CATEGORIES
 } from "./categories";
+import { detectDefaultLocale, type Locale } from "./i18n";
 
 export interface RawKVAdapter {
   get<T>(key: string, fallback: T): Promise<T>;
@@ -161,6 +162,7 @@ export function getStorageAdapter(): RawKVAdapter {
 export const STORAGE_KEYS = {
   ACTIVE_SOURCE: "xfc:active-source:v1",
   ACTIVE_SCOPE: "xfc:active-scope:v1",
+  LOCALE: "xfc:locale:v1",
   SETTINGS: "xfc:settings:v4",
   AUTO_START_TRIGGER: "xfc:auto-start-trigger:v1",
   AI_SETTINGS: "xfc:ai-settings:v1",
@@ -259,6 +261,18 @@ export async function getActiveScope(): Promise<ListScope> {
 export async function setActiveScope(scope: ListScope): Promise<ListScope> {
   const clean: ListScope = scope === "followers" ? "followers" : "following";
   await activeAdapter.set(STORAGE_KEYS.ACTIVE_SCOPE, clean);
+  return clean;
+}
+
+export async function getLocale(): Promise<Locale> {
+  const val = await activeAdapter.get<string>(STORAGE_KEYS.LOCALE, "");
+  if (val === "en" || val === "zh") return val;
+  return detectDefaultLocale();
+}
+
+export async function setLocale(locale: Locale): Promise<Locale> {
+  const clean: Locale = locale === "en" ? "en" : "zh";
+  await activeAdapter.set(STORAGE_KEYS.LOCALE, clean);
   return clean;
 }
 

@@ -16,6 +16,7 @@ import {
   Coffee,
   Download,
   ExternalLink,
+  Globe,
   Play,
   Rocket,
   RotateCcw,
@@ -41,6 +42,7 @@ import {
   DEFAULT_AI_CATEGORIES,
   DEFAULT_SCHEDULER_SETTINGS,
   getActiveScope,
+  getLocale,
   getStorageAdapter,
   loadAiSettings,
   loadDataset,
@@ -51,6 +53,7 @@ import {
   saveAiTags,
   saveReviewChanges,
   setActiveScope,
+  setLocale as persistLocale,
   updateWhitelist
 } from "../shared/storage";
 import { computeRolling24hQuota } from "../shared/anti-ban";
@@ -69,6 +72,13 @@ import {
   isMutualForScope,
   type SmartPresetRule
 } from "../shared/smart-rules";
+import {
+  detectDefaultLocale,
+  localizeCategory,
+  localizeRule,
+  t,
+  type Locale
+} from "../shared/i18n";
 import { runAiClassification } from "../shared/ai-classifier";
 import { TaskController } from "../shared/engines";
 import { buildDemoAccounts, buildDemoFollowers } from "../shared/demo-data";
@@ -85,6 +95,7 @@ interface UndoSnapshot {
 }
 
 export function DashboardApp() {
+  const [locale, setLocaleState] = useState<Locale>(() => detectDefaultLocale());
   const [scope, setScopeState] = useState<ListScope>("following");
   const scopeRef = useRef<ListScope>("following");
   const [followingCountBadge, setFollowingCountBadge] = useState<number>(0);
@@ -117,23 +128,30 @@ export function DashboardApp() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const isFollowers = scope === "followers";
-  const actionLabel = isFollowers ? "移除粉丝" : "取消关注";
-  const listNoun = isFollowers ? "粉丝" : "关注";
+  const actionLabel = isFollowers
+    ? t(locale, "移除粉丝", "Remove Followers")
+    : t(locale, "取消关注", "Unfollow");
+  const listNoun = isFollowers
+    ? t(locale, "粉丝", "Followers")
+    : t(locale, "关注", "Following");
 
   const showNotice = useCallback((msg: string) => {
     setToast(msg);
   }, []);
 
   const reload = useCallback(async (explicitScope?: ListScope) => {
-    const activeScope = explicitScope ?? (await getActiveScope());
+    const [activeScope, savedLocale, dsFollowing, dsFollowers, aiCfg] =
+      await Promise.all([
+        explicitScope ? Promise.resolve(explicitScope) : getActiveScope(),
+        getLocale(),
+        loadDataset("", "following"),
+        loadDataset("", "followers"),
+        loadAiSettings()
+      ]);
+
     scopeRef.current = activeScope;
     setScopeState(activeScope);
-
-    const [dsFollowing, dsFollowers, aiCfg] = await Promise.all([
-      loadDataset("", "following"),
-      loadDataset("", "followers"),
-      loadAiSettings()
-    ]);
+    setLocaleState(savedLocale);
 
     setFollowingCountBadge(dsFollowing.accounts.length);
     setFollowersCountBadge(dsFollowers.accounts.length);
@@ -172,6 +190,12 @@ export function DashboardApp() {
     });
     return unsub;
   }, [reload]);
+
+  const handleToggleLocale = async () => {
+    const next: Locale = locale === "zh" ? "en" : "zh";
+    setLocaleState(next);
+    await persistLocale(next);
+  };
 
   const handleSwitchScope = async (nextScope: ListScope) => {
     if (nextScope === scopeRef.current) return;
@@ -279,10 +303,18 @@ export function DashboardApp() {
     async (accountId: string, nextWhitelisted: boolean) => {
       if (!dataset.source_user_id) return;
       await updateWhitelist(dataset.source_user_id, [accountId], nextWhitelisted);
-      showNotice(nextWhitelisted ? "已加入永久白名单保护（关注与粉丝模式同步生效）。" : "已移出白名单。");
+      showNotice(
+        nextWhitelisted
+          ? t(
+              locale,
+              "已加入永久白名单保护（关注与粉丝模式同步生效）。",
+              "Added to permanent whitelist (shared across Following & Followers)."
+            )
+          : t(locale, "已移出白名单。", "Removed from whitelist.")
+      );
       await reload(scope);
     },
-    [dataset.source_user_id, reload, scope, showNotice]
+    [dataset.source_user_id, locale, reload, scope, showNotice]
   );
 
   const handleCategoryChange = useCallback(
@@ -293,27 +325,34 @@ export function DashboardApp() {
           account_id: accountId,
           category: nextCategory,
           confidence: 1,
-          reason: "手动修改分类",
+          reason: t(locale, "手动修改分类", "Manually categorized"),
           source: "manual",
           tagged_at: nowIso()
         }
       ]);
       await reload(scope);
     },
-    [dataset.source_user_id, reload, scope]
+    [dataset.source_user_id, locale, reload, scope]
   );
 
   const applySmartRule = async (rule: SmartPresetRule) => {
     if (!dataset.source_user_id) return;
+    const ruleText = localizeRule(rule, locale);
     const matched = accounts.filter(rule.match);
     if (matched.length === 0) {
-      showNotice(`当前没有符合「${rule.title}」的账号。`);
+      showNotice(
+        t(
+          locale,
+          `当前没有符合「${ruleText.title}」的账号。`,
+          `No accounts match "${ruleText.title}".`
+        )
+      );
       return;
     }
 
     if (rule.actionType === "add_whitelist") {
       setUndoStack({
-        label: rule.title,
+        label: ruleText.title,
         scope,
         reviews: matched.map((a) => ({
           account_id: a.account_id,
@@ -329,13 +368,19 @@ export function DashboardApp() {
         matched.map((a) => a.account_id),
         true
       );
-      showNotice(`已将 ${matched.length} 位互关好友加入永久白名单！`);
+      showNotice(
+        t(
+          locale,
+          `已将 ${matched.length} 位互关好友加入永久白名单！`,
+          `Added ${matched.length} mutual friends to the permanent whitelist!`
+        )
+      );
       await reload(scope);
       return;
     }
 
     setUndoStack({
-      label: rule.title,
+      label: ruleText.title,
       scope,
       reviews: matched.map((a) => ({
         account_id: a.account_id,
@@ -348,7 +393,13 @@ export function DashboardApp() {
       { scope }
     );
     const q = await rebuildUnfollowQueue(dataset.source_user_id, scope);
-    showNotice(`已标记 ${matched.length} 人为${actionLabel}（当前共 ${q.queued} 人）。`);
+    showNotice(
+      t(
+        locale,
+        `已标记 ${matched.length} 人为${actionLabel}（当前共 ${q.queued} 人）。`,
+        `Marked ${matched.length} accounts for ${actionLabel} (${q.queued} total in queue).`
+      )
+    );
     await reload(scope);
   };
 
@@ -364,8 +415,16 @@ export function DashboardApp() {
     setUndoStack({
       label:
         targetStatus === "remove"
-          ? `全部标记为${actionLabel} (${candidates.length}人)`
-          : `全部标记为保留 (${candidates.length}人)`,
+          ? t(
+              locale,
+              `全部标记为${actionLabel} (${candidates.length}人)`,
+              `Mark all to ${actionLabel} (${candidates.length})`
+            )
+          : t(
+              locale,
+              `全部标记为保留 (${candidates.length}人)`,
+              `Mark all as Keep (${candidates.length})`
+            ),
       scope,
       reviews: candidates.map((a) => ({
         account_id: a.account_id,
@@ -380,8 +439,16 @@ export function DashboardApp() {
     await rebuildUnfollowQueue(dataset.source_user_id, scope);
     showNotice(
       targetStatus === "remove"
-        ? `已将当前筛选的 ${candidates.length} 个账号全部标记为${actionLabel}！`
-        : `已将当前筛选的 ${candidates.length} 个账号全部标记为保留。`
+        ? t(
+            locale,
+            `已将当前筛选的 ${candidates.length} 个账号全部标记为${actionLabel}！`,
+            `Marked all ${candidates.length} filtered accounts for ${actionLabel}!`
+          )
+        : t(
+            locale,
+            `已将当前筛选的 ${candidates.length} 个账号全部标记为保留。`,
+            `Marked all ${candidates.length} filtered accounts as Keep.`
+          )
     );
     await reload(scope);
   };
@@ -399,12 +466,13 @@ export function DashboardApp() {
       scope: undoStack.scope
     });
     await rebuildUnfollowQueue(dataset.source_user_id, undoStack.scope);
-    showNotice(`已撤销「${undoStack.label}」。`);
+    showNotice(
+      t(locale, `已撤销「${undoStack.label}」。`, `Undid "${undoStack.label}".`)
+    );
     setUndoStack(null);
     await reload(scope);
   };
 
-  // Jump to X AND automatically trigger immediate unfollow / follower removal execution!
   const handleJumpAndAutoExecute = async () => {
     if (!dataset.source_user_id || stats.toRemove === 0) return;
     await setActiveScope(scope);
@@ -448,18 +516,26 @@ export function DashboardApp() {
     try {
       const text = await file.text();
       const rows = parseCSV(text);
-      if (rows.length === 0) throw new Error("CSV 文件为空。");
+      if (rows.length === 0) throw new Error(t(locale, "CSV 文件为空。", "CSV file is empty."));
       const { sourceUserId, accounts: imported } = normalizeCsvRowsToAccounts(
         rows,
         dataset.source_user_id || "10000001"
       );
       stepInitializedRef.current = true;
       await restoreFullDatasetFromAccounts(sourceUserId, imported, scope);
-      showNotice(`成功导入 ${imported.length} 个${listNoun}账号！`);
+      showNotice(
+        t(
+          locale,
+          `成功导入 ${imported.length} 个${listNoun}账号！`,
+          `Imported ${imported.length} ${listNoun.toLowerCase()} accounts!`
+        )
+      );
       setStep(2);
       await reload(scope);
     } catch (err: any) {
-      showNotice(`导入失败：${err?.message || String(err)}`);
+      showNotice(
+        t(locale, `导入失败：${err?.message || String(err)}`, `Import failed: ${err?.message || String(err)}`)
+      );
     }
   };
 
@@ -471,8 +547,16 @@ export function DashboardApp() {
     await restoreFullDatasetFromAccounts("88482026", demoAccounts, scope);
     showNotice(
       isFollowers
-        ? `已载入 ${demoAccounts.length} 条仿真粉丝样本，自动生成粉丝健康度、僵尸粉占比与受众领域画像！`
-        : `已载入 ${demoAccounts.length} 条仿真关注样本，并自动完成 12 大领域分类！`
+        ? t(
+            locale,
+            `已载入 ${demoAccounts.length} 条仿真粉丝样本，自动生成粉丝健康度、僵尸粉占比与受众领域画像！`,
+            `Loaded ${demoAccounts.length} demo followers with health score, bot ratio, and audience categories!`
+          )
+        : t(
+            locale,
+            `已载入 ${demoAccounts.length} 条仿真关注样本，并自动完成 13 大领域分类！`,
+            `Loaded ${demoAccounts.length} demo accounts across 13 categories!`
+          )
     );
     setStep(2);
     await reload(scope);
@@ -480,17 +564,18 @@ export function DashboardApp() {
 
   const handleClearData = async () => {
     if (!dataset.source_user_id) return;
-    if (
-      !window.confirm(
-        `确定清空当前「${isFollowers ? "我的粉丝" : "我关注的人"}」本地缓存吗？不会影响你的 X 账号。`
+    const confirmed = window.confirm(
+      t(
+        locale,
+        `确定清空当前「${isFollowers ? "我的粉丝" : "我关注的人"}」本地缓存吗？不会影响你的 X 账号。`,
+        `Clear local cache for "${isFollowers ? "Followers" : "Following"}"? This does not affect your X account.`
       )
-    ) {
-      return;
-    }
+    );
+    if (!confirmed) return;
     await clearActiveAccountData(dataset.source_user_id, scope);
     setUndoStack(null);
     setStep(1);
-    showNotice(`当前${listNoun}缓存已清空。`);
+    showNotice(t(locale, `当前${listNoun}缓存已清空。`, "Local cache cleared."));
     await reload(scope);
   };
 
@@ -507,7 +592,13 @@ export function DashboardApp() {
         controller: ctrl,
         onProgress: setAiProgress
       });
-      showNotice(`已完成 ${count} 个${listNoun}账号的 AI 分类更新。`);
+      showNotice(
+        t(
+          locale,
+          `已完成 ${count} 个${listNoun}账号的 AI 分类更新。`,
+          `Updated categories for ${count} accounts.`
+        )
+      );
       await reload(scope);
     } catch (err: any) {
       setAiProgress({ phase: "error", message: err?.message || String(err) });
@@ -537,25 +628,42 @@ export function DashboardApp() {
   }> = [
     {
       num: 1,
-      title: isFollowers ? "第一步：获取粉丝名单" : "第一步：获取关注名单",
-      subtitle: stats.total > 0 ? `已同步 ${stats.total} 人` : `去 X 采集${listNoun}或导入`,
+      title: isFollowers
+        ? t(locale, "第一步：获取粉丝名单", "Step 1: Collect Followers")
+        : t(locale, "第一步：获取关注名单", "Step 1: Collect Following"),
+      subtitle:
+        stats.total > 0
+          ? t(locale, `已同步 ${stats.total} 人`, `${stats.total} synced`)
+          : t(locale, `去 X 采集${listNoun}或导入`, "Collect on X or import CSV"),
       done: stats.total > 0
     },
     {
       num: 2,
-      title: isFollowers ? "第二步：粉丝画像分析 & 挑选" : "第二步：按分类挑选账号",
+      title: isFollowers
+        ? t(locale, "第二步：粉丝画像分析 & 挑选", "Step 2: Analyze & Select")
+        : t(locale, "第二步：按分类挑选账号", "Step 2: Filter & Select"),
       subtitle:
         stats.toRemove > 0
-          ? `已标记 ${stats.toRemove} 人${actionLabel}`
+          ? t(
+              locale,
+              `已标记 ${stats.toRemove} 人${actionLabel}`,
+              `${stats.toRemove} queued`
+            )
           : isFollowers
-            ? "画像分析与僵尸粉识别"
-            : "12 大领域分类筛选",
+            ? t(locale, "画像分析与僵尸粉识别", "Health score & bot detection")
+            : t(locale, "13 大领域分类筛选", "13 categories & smart rules"),
       done: stats.toRemove > 0
     },
     {
       num: 3,
-      title: isFollowers ? "第三步：自动执行移除粉丝" : "第三步：自动执行取消关注",
-      subtitle: `间隔 ~${intervalSec} 秒 · 跳转即自动开跑`,
+      title: isFollowers
+        ? t(locale, "第三步：自动执行移除粉丝", "Step 3: Auto Remove Followers")
+        : t(locale, "第三步：自动执行取消关注", "Step 3: Auto Unfollow"),
+      subtitle: t(
+        locale,
+        `间隔 ~${intervalSec} 秒 · 跳转即自动开跑`,
+        `~${intervalSec}s delay · Auto-starts on X`
+      ),
       done: stats.done > 0 && stats.toRemove === 0
     }
   ];
@@ -572,7 +680,11 @@ export function DashboardApp() {
             <div>
               <h1 className="text-sm font-bold">X Follow Cleaner Pro</h1>
               <p className="text-[11px] text-slate-500">
-                关注清理 & 粉丝画像移除向导
+                {t(
+                  locale,
+                  "关注清理 & 粉丝画像移除向导",
+                  "Following Cleaner & Follower Analytics"
+                )}
               </p>
             </div>
           </div>
@@ -589,7 +701,7 @@ export function DashboardApp() {
               }`}
             >
               <UserCheck className="w-3.5 h-3.5" />
-              <span>管理我关注的人</span>
+              <span>{t(locale, "管理我关注的人", "Following")}</span>
               {followingCountBadge > 0 ? (
                 <span
                   className={`px-1.5 py-0.2 rounded-full text-[10px] ${
@@ -613,7 +725,7 @@ export function DashboardApp() {
               }`}
             >
               <Users className="w-3.5 h-3.5" />
-              <span>分析与清理粉丝</span>
+              <span>{t(locale, "分析与清理粉丝", "Followers")}</span>
               {followersCountBadge > 0 ? (
                 <span
                   className={`px-1.5 py-0.2 rounded-full text-[10px] ${
@@ -642,7 +754,7 @@ export function DashboardApp() {
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-600 cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>导入 CSV</span>
+              <span>{t(locale, "导入 CSV", "Import")}</span>
             </button>
             {stats.total > 0 ? (
               <button
@@ -651,7 +763,7 @@ export function DashboardApp() {
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-600 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>备份 CSV</span>
+                <span>{t(locale, "备份 CSV", "Export")}</span>
               </button>
             ) : null}
             <button
@@ -660,7 +772,16 @@ export function DashboardApp() {
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200 text-xs font-semibold cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>AI 分类设置</span>
+              <span>{t(locale, "AI 分类", "AI Tags")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleToggleLocale()}
+              title={t(locale, "Switch to English", "切换为中文")}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+            >
+              <Globe className="w-3.5 h-3.5 text-slate-500" />
+              <span>{locale === "zh" ? "EN" : "中文"}</span>
             </button>
           </div>
         </div>
@@ -668,7 +789,7 @@ export function DashboardApp() {
 
       <main className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6 flex-1">
         {/* Horizontal 3-Step Stepper */}
-        <nav aria-label="操作步骤" className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <nav aria-label="Wizard steps" className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           {stepsMeta.map((item) => {
             const active = step === item.num;
             return (
@@ -720,7 +841,7 @@ export function DashboardApp() {
               onClick={() => setToast("")}
               className="text-sky-600 hover:text-sky-800 font-semibold cursor-pointer"
             >
-              知道了
+              {t(locale, "知道了", "Dismiss")}
             </button>
           </div>
         ) : null}
@@ -740,13 +861,29 @@ export function DashboardApp() {
                 <div className="space-y-2 max-w-lg mx-auto">
                   <h2 className="text-xl font-bold">
                     {isFollowers
-                      ? "第一步：采集你的 X 粉丝名单并分析受众画像"
-                      : "第一步：获取你的 X 关注列表"}
+                      ? t(
+                          locale,
+                          "第一步：采集你的 X 粉丝名单并分析受众画像",
+                          "Step 1: Collect & Analyze Your X Followers"
+                        )
+                      : t(
+                          locale,
+                          "第一步：获取你的 X 关注列表",
+                          "Step 1: Collect Your X Following List"
+                        )}
                   </h2>
                   <p className="text-sm text-slate-500 leading-relaxed">
                     {isFollowers
-                      ? "不需要复制任何代码。点击下方按钮打开你的 X「粉丝 (Followers)」页面，点击右下角悬浮向导即可断点续采粉丝名单，自动分析粉丝健康度、受众领域分布、识别僵尸假粉与营销号并支持一键移除。"
-                      : "不需要复制任何代码。点击下方按钮打开你的 X「正在关注 (Following)」页面，点击右下角悬浮向导即可断点续采全部关注人，并自动按简介归入 Web3、编程、创作者、投资、金融、八卦等 12 大分类。"}
+                      ? t(
+                          locale,
+                          "不需要复制任何代码。点击下方按钮打开你的 X「粉丝 (Followers)」页面，点击右下角悬浮向导即可断点续采粉丝名单，自动分析粉丝健康度、受众领域分布、识别僵尸假粉与营销号并支持一键移除。",
+                          "No cURL copy needed. Open your X Followers page, click the floating wizard at the bottom-right to collect followers with checkpoint resume, analyze health & bot ratio, and remove unwanted followers in one click."
+                        )
+                      : t(
+                          locale,
+                          "不需要复制任何代码。点击下方按钮打开你的 X「正在关注 (Following)」页面，点击右下角悬浮向导即可断点续采全部关注人，并自动按简介归入 Web3、编程、AI、成人/NSFW、投资、金融、八卦等 13 大分类。",
+                          "No cURL copy needed. Open your X Following page, click the floating wizard at the bottom-right to collect accounts with checkpoint resume, and auto-tag them into 13 categories including Web3, Coding, AI, Adult/NSFW, Finance, and more."
+                        )}
                   </p>
                 </div>
 
@@ -763,7 +900,9 @@ export function DashboardApp() {
                     }`}
                   >
                     <span>
-                      {isFollowers ? "打开 X 粉丝列表页采集" : "打开 X 关注列表页采集"}
+                      {isFollowers
+                        ? t(locale, "打开 X 粉丝列表页采集", "Open X Followers Page")
+                        : t(locale, "打开 X 关注列表页采集", "Open X Following Page")}
                     </span>
                     <ExternalLink className="w-4 h-4" />
                   </a>
@@ -775,7 +914,9 @@ export function DashboardApp() {
                   >
                     <Play className="w-4 h-4" />
                     <span>
-                      {isFollowers ? "用仿真粉丝数据体验画像分析" : "先用演示数据体验流程"}
+                      {isFollowers
+                        ? t(locale, "用仿真粉丝数据体验画像分析", "Try Demo Followers")
+                        : t(locale, "先用演示数据体验流程", "Try Demo Data")}
                     </span>
                   </button>
                 </div>
@@ -787,13 +928,28 @@ export function DashboardApp() {
                 </div>
                 <div className="space-y-2 max-w-lg mx-auto">
                   <h2 className="text-xl font-bold">
-                    已同步 {stats.total.toLocaleString("zh-CN")} 位{listNoun}账号
+                    {t(
+                      locale,
+                      `已同步 ${stats.total.toLocaleString("zh-CN")} 位${listNoun}账号`,
+                      `Synced ${stats.total.toLocaleString("en-US")} ${listNoun} Accounts`
+                    )}
                   </h2>
                   <p className="text-sm text-slate-500">
-                    其中互相关注好友 <strong className="text-emerald-700">{stats.mutuals} 人</strong>
-                    {isFollowers && followerAnalytics
-                      ? ` · 粉丝健康度 ${followerAnalytics.healthyScore} 分 · 疑似僵尸粉 ${followerAnalytics.suspectedBotCount} 人`
-                      : "，所有账号已自动完成 12 大领域分类。"}
+                    {locale === "en" ? (
+                      <>
+                        Includes <strong className="text-emerald-700">{stats.mutuals} mutuals</strong>
+                        {isFollowers && followerAnalytics
+                          ? ` · Health score ${followerAnalytics.healthyScore}/100 · ${followerAnalytics.suspectedBotCount} suspected bots`
+                          : " · Auto-tagged across 13 categories."}
+                      </>
+                    ) : (
+                      <>
+                        其中互相关注好友 <strong className="text-emerald-700">{stats.mutuals} 人</strong>
+                        {isFollowers && followerAnalytics
+                          ? ` · 粉丝健康度 ${followerAnalytics.healthyScore} 分 · 疑似僵尸粉 ${followerAnalytics.suspectedBotCount} 人`
+                          : "，所有账号已自动完成 13 大领域分类。"}
+                      </>
+                    )}
                   </p>
                 </div>
 
@@ -809,8 +965,16 @@ export function DashboardApp() {
                   >
                     <span>
                       {isFollowers
-                        ? "进入第二步：查看粉丝画像分析 & 挑选移除粉丝"
-                        : "进入第二步：按分类挑选要取消关注的账号"}
+                        ? t(
+                            locale,
+                            "进入第二步：查看粉丝画像分析 & 挑选移除粉丝",
+                            "Next: Analyze Followers & Select"
+                          )
+                        : t(
+                            locale,
+                            "进入第二步：按分类挑选要取消关注的账号",
+                            "Next: Filter by Category & Select"
+                          )}
                     </span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
@@ -821,7 +985,9 @@ export function DashboardApp() {
                     rel="noreferrer"
                     className="inline-flex items-center gap-1.5 px-4 py-3 rounded-2xl border border-slate-200 hover:bg-slate-50 text-slate-600 text-xs font-semibold"
                   >
-                    <span>去 X 继续断点补充采集</span>
+                    <span>
+                      {t(locale, "去 X 继续断点补充采集", "Continue Collecting on X")}
+                    </span>
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 </div>
@@ -836,14 +1002,24 @@ export function DashboardApp() {
               <div className="space-y-3 text-center sm:text-left max-w-lg">
                 <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold">
                   <Coffee className="w-3.5 h-3.5" />
-                  <span>免费开源 · 欢迎关注 & 打赏支持</span>
+                  <span>
+                    {t(
+                      locale,
+                      "免费开源 · 欢迎关注 & 打赏支持",
+                      "Free & Open Source · Follow & Support"
+                    )}
+                  </span>
                 </div>
                 <div className="space-y-1">
                   <h3 className="text-base font-bold text-slate-900">
-                    作者 X 主页：@CrazyAIAgent
+                    {t(locale, "作者 X 主页：@CrazyAIAgent", "Author on X: @CrazyAIAgent")}
                   </h3>
                   <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
-                    本插件 100% 本地运行、完全免费。如果帮你省下了大量整理关注和清理僵尸粉的时间，欢迎关注我的推特交流，或右侧微信扫码请我喝杯咖啡 ☕
+                    {t(
+                      locale,
+                      "本插件 100% 本地运行、完全免费。如果帮你省下了大量整理关注和清理僵尸粉的时间，欢迎关注我的推特交流，或右侧微信扫码请我喝杯咖啡 ☕",
+                      "100% local-first & free. If this tool saved you hours cleaning your X list, follow me on X or buy me a coffee via WeChat Pay ☕"
+                    )}
                   </p>
                 </div>
                 <div className="pt-1 flex flex-wrap items-center justify-center sm:justify-start gap-2.5">
@@ -853,7 +1029,9 @@ export function DashboardApp() {
                     rel="noreferrer"
                     className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-xs transition"
                   >
-                    <span>关注推特 @CrazyAIAgent</span>
+                    <span>
+                      {t(locale, "关注推特 @CrazyAIAgent", "Follow @CrazyAIAgent on X")}
+                    </span>
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                   <span className="text-[11px] text-slate-400">
@@ -866,12 +1044,12 @@ export function DashboardApp() {
                 <div className="p-2 rounded-2xl bg-emerald-50/70 border border-emerald-200 shadow-xs">
                   <img
                     src="./wechat-tip.jpg"
-                    alt="微信赞赏收款码"
+                    alt={t(locale, "微信赞赏收款码", "WeChat Pay Tip QR Code")}
                     className="w-36 sm:w-40 rounded-xl object-contain bg-white"
                   />
                 </div>
                 <span className="text-[11px] font-medium text-slate-500">
-                  微信扫码赞赏支持
+                  {t(locale, "微信扫码赞赏支持", "Scan with WeChat to Tip")}
                 </span>
               </div>
             </div>
@@ -891,10 +1069,14 @@ export function DashboardApp() {
                     </div>
                     <div>
                       <h3 className="text-sm font-bold text-slate-900">
-                        粉丝质量与受众画像分析
+                        {t(locale, "粉丝质量与受众画像分析", "Follower Quality & Audience Analytics")}
                       </h3>
                       <p className="text-[11px] text-slate-500">
-                        基于已同步的 {followerAnalytics.total} 位粉丝实时统计，点击下方领域条可直接筛选对应受众
+                        {t(
+                          locale,
+                          `基于已同步的 ${followerAnalytics.total} 位粉丝实时统计，点击下方领域条可直接筛选对应受众`,
+                          `Live breakdown of ${followerAnalytics.total} synced followers. Click any category bar to filter.`
+                        )}
                       </p>
                     </div>
                   </div>
@@ -907,7 +1089,11 @@ export function DashboardApp() {
                     >
                       <AlertTriangle className="w-3.5 h-3.5" />
                       <span>
-                        一键标记清理疑似僵尸粉 ({ruleMatchCounts[zombieFollowerRule.id] || 0})
+                        {t(
+                          locale,
+                          `一键标记清理疑似僵尸粉 (${ruleMatchCounts[zombieFollowerRule.id] || 0})`,
+                          `Mark Suspected Bots (${ruleMatchCounts[zombieFollowerRule.id] || 0})`
+                        )}
                       </span>
                     </button>
                   ) : null}
@@ -916,7 +1102,9 @@ export function DashboardApp() {
                 {/* 4 Metric Tiles */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3">
-                    <div className="text-[11px] text-slate-500 font-medium">粉丝健康度评分</div>
+                    <div className="text-[11px] text-slate-500 font-medium">
+                      {t(locale, "粉丝健康度评分", "Health Score")}
+                    </div>
                     <div
                       className={`text-xl font-black mt-0.5 ${
                         followerAnalytics.healthyScore >= 80
@@ -927,25 +1115,39 @@ export function DashboardApp() {
                       }`}
                     >
                       {followerAnalytics.healthyScore}{" "}
-                      <span className="text-xs font-normal text-slate-500">/ 100 分</span>
+                      <span className="text-xs font-normal text-slate-500">
+                        {t(locale, "/ 100 分", "/ 100")}
+                      </span>
                     </div>
                     <div className="text-[11px] text-slate-400 mt-0.5">
-                      总计已分析 {followerAnalytics.total} 人
+                      {t(
+                        locale,
+                        `总计已分析 ${followerAnalytics.total} 人`,
+                        `${followerAnalytics.total} analyzed`
+                      )}
                     </div>
                   </div>
 
                   <div className="rounded-xl bg-emerald-50/60 border border-emerald-200/70 p-3">
-                    <div className="text-[11px] text-emerald-800 font-medium">互相关注率</div>
+                    <div className="text-[11px] text-emerald-800 font-medium">
+                      {t(locale, "互相关注率", "Mutual Rate")}
+                    </div>
                     <div className="text-xl font-black text-emerald-700 mt-0.5">
                       {followerAnalytics.mutualRate}%
                     </div>
                     <div className="text-[11px] text-emerald-700/80 mt-0.5">
-                      已回关好友 {followerAnalytics.mutualCount} 人
+                      {t(
+                        locale,
+                        `已回关好友 ${followerAnalytics.mutualCount} 人`,
+                        `${followerAnalytics.mutualCount} mutuals`
+                      )}
                     </div>
                   </div>
 
                   <div className="rounded-xl bg-orange-50/70 border border-orange-200/80 p-3">
-                    <div className="text-[11px] text-orange-900 font-medium">疑似僵尸 / 空壳粉</div>
+                    <div className="text-[11px] text-orange-900 font-medium">
+                      {t(locale, "疑似僵尸 / 空壳粉", "Suspected Bots")}
+                    </div>
                     <div className="text-xl font-black text-orange-600 mt-0.5">
                       {followerAnalytics.suspectedBotCount}{" "}
                       <span className="text-xs font-semibold">
@@ -953,18 +1155,26 @@ export function DashboardApp() {
                       </span>
                     </div>
                     <div className="text-[11px] text-orange-800/80 mt-0.5">
-                      0 推文空号共 {followerAnalytics.zeroTweetCount} 人
+                      {t(
+                        locale,
+                        `0 推文空号共 ${followerAnalytics.zeroTweetCount} 人`,
+                        `${followerAnalytics.zeroTweetCount} zero-post accounts`
+                      )}
                     </div>
                   </div>
 
                   <div className="rounded-xl bg-sky-50/70 border border-sky-200/80 p-3">
-                    <div className="text-[11px] text-sky-900 font-medium">蓝标认证 / 万粉大V</div>
+                    <div className="text-[11px] text-sky-900 font-medium">
+                      {t(locale, "蓝标认证 / 万粉大V", "Verified / 10K+ KOLs")}
+                    </div>
                     <div className="text-xl font-black text-sky-700 mt-0.5">
                       {followerAnalytics.verifiedOrKolCount}{" "}
-                      <span className="text-xs font-normal">人</span>
+                      <span className="text-xs font-normal">
+                        {t(locale, "人", "")}
+                      </span>
                     </div>
                     <div className="text-[11px] text-sky-800/80 mt-0.5">
-                      高影响力真实粉丝
+                      {t(locale, "高影响力真实粉丝", "High-signal followers")}
                     </div>
                   </div>
                 </div>
@@ -973,7 +1183,11 @@ export function DashboardApp() {
                 {followerAnalytics.topCategories.length > 0 ? (
                   <div className="pt-2 border-t border-slate-100 space-y-2">
                     <div className="text-xs font-semibold text-slate-600">
-                      粉丝受众领域分布（点击任意领域可筛选查看）：
+                      {t(
+                        locale,
+                        "粉丝受众领域分布（点击任意领域可筛选查看）：",
+                        "Top Audience Categories (click to filter):"
+                      )}
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
                       {followerAnalytics.topCategories.map((item) => {
@@ -996,7 +1210,9 @@ export function DashboardApp() {
                             }`}
                           >
                             <div className="flex items-center justify-between text-xs font-semibold text-slate-800">
-                              <span className="truncate">{item.category}</span>
+                              <span className="truncate">
+                                {localizeCategory(item.category, locale)}
+                              </span>
                               <span className="text-indigo-600 shrink-0 ml-2">
                                 {item.percent}% ({item.count})
                               </span>
@@ -1022,11 +1238,19 @@ export function DashboardApp() {
                 <div className="flex items-center gap-2.5 text-xs sm:text-sm text-emerald-950">
                   <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0" />
                   <span>
-                    防误删建议：你有{" "}
-                    <strong>
-                      {stats.unprotectedMutuals} 位互相关注的{isFollowers ? "好友粉丝" : "好友"}
-                    </strong>{" "}
-                    尚未锁定保护，建议先一键加入永久白名单。
+                    {locale === "en" ? (
+                      <>
+                        Safety Tip: <strong>{stats.unprotectedMutuals} mutuals</strong> are not whitelisted yet. Protect them before batch cleaning.
+                      </>
+                    ) : (
+                      <>
+                        防误删建议：你有{" "}
+                        <strong>
+                          {stats.unprotectedMutuals} 位互相关注的{isFollowers ? "好友粉丝" : "好友"}
+                        </strong>{" "}
+                        尚未锁定保护，建议先一键加入永久白名单。
+                      </>
+                    )}
                   </span>
                 </div>
                 <button
@@ -1034,14 +1258,22 @@ export function DashboardApp() {
                   onClick={() => applySmartRule(protectRule)}
                   className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer shrink-0"
                 >
-                  一键保护全部互关好友 ({stats.unprotectedMutuals})
+                  {t(
+                    locale,
+                    `一键保护全部互关好友 (${stats.unprotectedMutuals})`,
+                    `Whitelist All Mutuals (${stats.unprotectedMutuals})`
+                  )}
                 </button>
               </div>
             ) : stats.whitelisted > 0 ? (
               <div className="rounded-xl bg-emerald-50/60 border border-emerald-200/80 px-4 py-2 text-xs text-emerald-800 flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-emerald-600" />
                 <span>
-                  已永久白名单锁定保护 {stats.whitelisted} 位账号，后续任何全选或批量{actionLabel}均不会误伤。
+                  {t(
+                    locale,
+                    `已永久白名单锁定保护 ${stats.whitelisted} 位账号，后续任何全选或批量${actionLabel}均不会误伤。`,
+                    `${stats.whitelisted} accounts are permanently whitelisted and protected from bulk actions.`
+                  )}
                 </span>
               </div>
             ) : null}
@@ -1052,11 +1284,23 @@ export function DashboardApp() {
                 <div>
                   <h2 className="text-base font-bold">
                     {isFollowers
-                      ? "第二步：按领域或异常特征挑选要移除的粉丝"
-                      : "第二步：按分类或智能条件挑选账号"}
+                      ? t(
+                          locale,
+                          "第二步：按领域或异常特征挑选要移除的粉丝",
+                          "Step 2: Filter & Select Followers to Remove"
+                        )
+                      : t(
+                          locale,
+                          "第二步：按分类或智能条件挑选账号",
+                          "Step 2: Filter by Category & Select Accounts"
+                        )}
                   </h2>
                   <p className="text-xs text-slate-500">
-                    点选下方「快捷挑选」或「领域分类胶囊」，可一键将筛选出的账号标记为{actionLabel}。
+                    {t(
+                      locale,
+                      `点选下方「快捷挑选」或「领域分类胶囊」，可一键将筛选出的账号标记为${actionLabel}。`,
+                      "Use Smart Presets or Category Pills below to quickly select accounts."
+                    )}
                   </p>
                 </div>
                 {undoStack ? (
@@ -1066,26 +1310,29 @@ export function DashboardApp() {
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-50 text-sky-700 text-xs font-semibold cursor-pointer"
                   >
                     <Undo2 className="w-3.5 h-3.5" />
-                    <span>撤销上一步</span>
+                    <span>{t(locale, "撤销上一步", "Undo")}</span>
                   </button>
                 ) : null}
               </div>
 
               {/* 1-Click Smart Rules Row */}
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                <span className="text-xs text-slate-400 font-medium">快捷挑选：</span>
+                <span className="text-xs text-slate-400 font-medium">
+                  {t(locale, "快捷挑选：", "Smart Presets:")}
+                </span>
                 {removeRules.map((rule) => {
                   const cnt = ruleMatchCounts[rule.id] || 0;
+                  const ruleText = localizeRule(rule, locale);
                   return (
                     <button
                       key={rule.id}
                       type="button"
                       disabled={cnt === 0}
-                      title={rule.description}
+                      title={ruleText.description}
                       onClick={() => applySmartRule(rule)}
                       className="px-3 py-1.5 rounded-xl border border-rose-200 bg-rose-50/60 hover:bg-rose-100 text-rose-900 text-xs font-semibold transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
-                      + {rule.title} ({cnt})
+                      + {ruleText.title} ({cnt})
                     </button>
                   );
                 })}
@@ -1093,7 +1340,9 @@ export function DashboardApp() {
 
               {/* Clean Category Pills */}
               <div className="flex flex-wrap items-center gap-1.5 pt-3 border-t border-slate-100 text-xs">
-                <span className="text-slate-400 font-medium mr-1">领域分类：</span>
+                <span className="text-slate-400 font-medium mr-1">
+                  {t(locale, "领域分类：", "Categories:")}
+                </span>
                 <button
                   type="button"
                   onClick={() => {
@@ -1106,7 +1355,7 @@ export function DashboardApp() {
                       : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-violet-50"
                   }`}
                 >
-                  全部 ({stats.total})
+                  {t(locale, `全部 (${stats.total})`, `All (${stats.total})`)}
                 </button>
                 {stats.categories.map(([cat, cnt]) => {
                   const active = filters.aiCategory === cat;
@@ -1124,7 +1373,7 @@ export function DashboardApp() {
                           : "bg-white text-slate-700 border-slate-200 hover:border-violet-300"
                       }`}
                     >
-                      {cat} ({cnt})
+                      {localizeCategory(cat, locale)} ({cnt})
                     </button>
                   );
                 })}
@@ -1141,7 +1390,11 @@ export function DashboardApp() {
                       setFilters((p) => ({ ...p, query: e.target.value }));
                       setPage(1);
                     }}
-                    placeholder="搜名字、@用户名、简介关键词…"
+                    placeholder={t(
+                      locale,
+                      "搜名字、@用户名、简介关键词…",
+                      "Search name, @handle, bio keywords..."
+                    )}
                     className="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-sky-500"
                   />
                 </div>
@@ -1162,7 +1415,9 @@ export function DashboardApp() {
                         : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
                     }`}
                   >
-                    {isFollowers ? "仅看未回关的纯粉丝" : "仅看对方未回关"}
+                    {isFollowers
+                      ? t(locale, "仅看未回关的纯粉丝", "Non-mutuals only")
+                      : t(locale, "仅看对方未回关", "Not following back")}
                   </button>
 
                   <button
@@ -1180,7 +1435,7 @@ export function DashboardApp() {
                         : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
                     }`}
                   >
-                    仅看 0 推文空号
+                    {t(locale, "仅看 0 推文空号", "0 posts only")}
                   </button>
 
                   <button
@@ -1189,7 +1444,11 @@ export function DashboardApp() {
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 font-medium cursor-pointer"
                   >
                     <SlidersHorizontal className="w-3.5 h-3.5" />
-                    <span>{showAdvancedFilters ? "收起更多条件" : "更多筛选"}</span>
+                    <span>
+                      {showAdvancedFilters
+                        ? t(locale, "收起更多条件", "Hide Filters")
+                        : t(locale, "更多筛选", "More Filters")}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1198,7 +1457,9 @@ export function DashboardApp() {
               {showAdvancedFilters ? (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-100 text-xs">
                   <label className="space-y-1">
-                    <span className="text-slate-500">粉丝至多 (人)</span>
+                    <span className="text-slate-500">
+                      {t(locale, "粉丝至多 (人)", "Max Followers")}
+                    </span>
                     <input
                       type="number"
                       min={0}
@@ -1210,12 +1471,14 @@ export function DashboardApp() {
                         }));
                         setPage(1);
                       }}
-                      placeholder="不限"
+                      placeholder={t(locale, "不限", "Any")}
                       className="w-full px-3 py-1.5 rounded-xl border border-slate-200"
                     />
                   </label>
                   <label className="space-y-1">
-                    <span className="text-slate-500">蓝标认证</span>
+                    <span className="text-slate-500">
+                      {t(locale, "蓝标认证", "Verification")}
+                    </span>
                     <select
                       value={filters.verifiedFilter}
                       onChange={(e) => {
@@ -1227,13 +1490,15 @@ export function DashboardApp() {
                       }}
                       className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white"
                     >
-                      <option value="all">全部</option>
-                      <option value="unverified">仅非蓝标</option>
-                      <option value="verified">仅蓝标认证</option>
+                      <option value="all">{t(locale, "全部", "All")}</option>
+                      <option value="unverified">{t(locale, "仅非蓝标", "Unverified only")}</option>
+                      <option value="verified">{t(locale, "仅蓝标认证", "Verified only")}</option>
                     </select>
                   </label>
                   <label className="space-y-1">
-                    <span className="text-slate-500">标记状态</span>
+                    <span className="text-slate-500">
+                      {t(locale, "标记状态", "Review Status")}
+                    </span>
                     <select
                       value={filters.reviewFilter}
                       onChange={(e) => {
@@ -1245,15 +1510,19 @@ export function DashboardApp() {
                       }}
                       className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white"
                     >
-                      <option value="all">全部</option>
-                      <option value="undecided">未标记</option>
-                      <option value="remove">已标记{actionLabel}</option>
-                      <option value="keep">保留</option>
-                      <option value="done">已处理完成</option>
+                      <option value="all">{t(locale, "全部", "All")}</option>
+                      <option value="undecided">{t(locale, "未标记", "Unreviewed")}</option>
+                      <option value="remove">
+                        {t(locale, `已标记${actionLabel}`, `Marked to ${actionLabel}`)}
+                      </option>
+                      <option value="keep">{t(locale, "保留", "Keep")}</option>
+                      <option value="done">{t(locale, "已处理完成", "Done")}</option>
                     </select>
                   </label>
                   <label className="space-y-1">
-                    <span className="text-slate-500">排序方式</span>
+                    <span className="text-slate-500">
+                      {t(locale, "排序方式", "Sort By")}
+                    </span>
                     <select
                       value={filters.sortBy}
                       onChange={(e) => {
@@ -1265,10 +1534,18 @@ export function DashboardApp() {
                       }}
                       className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white"
                     >
-                      <option value="statuses_asc">总发推数：从少到多</option>
-                      <option value="followers_asc">粉丝数：从少到多</option>
-                      <option value="followers_desc">粉丝数：从多到少</option>
-                      <option value="name_asc">用户名 A → Z</option>
+                      <option value="statuses_asc">
+                        {t(locale, "总发推数：从少到多", "Posts: Low → High")}
+                      </option>
+                      <option value="followers_asc">
+                        {t(locale, "粉丝数：从少到多", "Followers: Low → High")}
+                      </option>
+                      <option value="followers_desc">
+                        {t(locale, "粉丝数：从多到少", "Followers: High → Low")}
+                      </option>
+                      <option value="name_asc">
+                        {t(locale, "用户名 A → Z", "Handle A → Z")}
+                      </option>
                     </select>
                   </label>
                 </div>
@@ -1279,7 +1556,9 @@ export function DashboardApp() {
             <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs">
               <div className="flex items-center gap-2 text-slate-600">
                 <span>
-                  当前筛选结果：<strong className="text-slate-900">{filtered.length}</strong> 人
+                  {t(locale, "当前筛选结果：", "Showing:")}{" "}
+                  <strong className="text-slate-900">{filtered.length}</strong>{" "}
+                  {t(locale, "人", "accounts")}
                 </span>
                 {filters.aiCategory !== "all" ||
                 filters.query ||
@@ -1295,7 +1574,7 @@ export function DashboardApp() {
                     className="inline-flex items-center gap-1 text-sky-600 hover:text-sky-800 font-semibold cursor-pointer"
                   >
                     <RotateCcw className="w-3 h-3" />
-                    <span>清空筛选</span>
+                    <span>{t(locale, "清空筛选", "Reset")}</span>
                   </button>
                 ) : null}
               </div>
@@ -1307,14 +1586,16 @@ export function DashboardApp() {
                     onClick={() => handleBulkCurrentList("keep")}
                     className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold cursor-pointer"
                   >
-                    全部标记为保留
+                    {t(locale, "全部标记为保留", "Mark All as Keep")}
                   </button>
                   <button
                     type="button"
                     onClick={() => handleBulkCurrentList("remove")}
                     className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold shadow-xs cursor-pointer"
                   >
-                    全部标记为{actionLabel}
+                    {isFollowers
+                      ? t(locale, "全部标记为移除粉丝", "Mark All to Remove")
+                      : t(locale, "全部标记为取消关注", "Mark All to Unfollow")}
                   </button>
                 </div>
               ) : null}
@@ -1327,6 +1608,7 @@ export function DashboardApp() {
                   key={acc.account_id}
                   account={acc}
                   scope={scope}
+                  locale={locale}
                   availableCategories={availableCategories}
                   onReviewChange={handleReviewChange}
                   onToggleWhitelist={handleToggleWhitelist}
@@ -1335,7 +1617,7 @@ export function DashboardApp() {
               ))}
               {pageRows.length === 0 ? (
                 <div className="rounded-2xl bg-white border border-dashed border-slate-300 p-10 text-center text-sm text-slate-500">
-                  没有匹配当前筛选条件的账号。
+                  {t(locale, "没有匹配当前筛选条件的账号。", "No accounts match the current filters.")}
                 </div>
               ) : null}
             </div>
@@ -1344,7 +1626,7 @@ export function DashboardApp() {
             {totalPages > 1 ? (
               <div className="flex items-center justify-between pt-2 text-xs text-slate-600">
                 <span>
-                  第 {safePage} / {totalPages} 页
+                  {t(locale, `第 ${safePage} / ${totalPages} 页`, `Page ${safePage} of ${totalPages}`)}
                 </span>
                 <div className="flex gap-2">
                   <button
@@ -1353,7 +1635,7 @@ export function DashboardApp() {
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
                     className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-40 cursor-pointer"
                   >
-                    上一页
+                    {t(locale, "上一页", "Prev")}
                   </button>
                   <button
                     type="button"
@@ -1361,7 +1643,7 @@ export function DashboardApp() {
                     onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                     className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-40 cursor-pointer"
                   >
-                    下一页
+                    {t(locale, "下一页", "Next")}
                   </button>
                 </div>
               </div>
@@ -1370,9 +1652,19 @@ export function DashboardApp() {
             {/* Floating Bottom Wizard Action Bar */}
             <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-20 w-[min(92vw,760px)] rounded-2xl bg-slate-900 text-white px-5 py-3.5 shadow-2xl flex flex-wrap items-center justify-between gap-3">
               <div className="text-xs sm:text-sm">
-                已标记 <strong className="text-rose-400 text-base">{stats.toRemove}</strong> 人
-                {actionLabel}
-                <span className="text-slate-400 ml-2">（白名单保护 {stats.whitelisted} 人）</span>
+                {locale === "en" ? (
+                  <>
+                    Queued <strong className="text-rose-400 text-base">{stats.toRemove}</strong> to{" "}
+                    {actionLabel.toLowerCase()}
+                    <span className="text-slate-400 ml-2">({stats.whitelisted} whitelisted)</span>
+                  </>
+                ) : (
+                  <>
+                    已标记 <strong className="text-rose-400 text-base">{stats.toRemove}</strong> 人
+                    {actionLabel}
+                    <span className="text-slate-400 ml-2">（白名单保护 {stats.whitelisted} 人）</span>
+                  </>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 {stats.toRemove > 0 ? (
@@ -1383,12 +1675,20 @@ export function DashboardApp() {
                   >
                     <Rocket className="w-4 h-4" />
                     <span>
-                      前往 X 自动开始{actionLabel} ({stats.toRemove}人)
+                      {t(
+                        locale,
+                        `前往 X 自动开始${actionLabel} (${stats.toRemove}人)`,
+                        `Go to X & Auto ${actionLabel} (${stats.toRemove})`
+                      )}
                     </span>
                   </button>
                 ) : (
                   <span className="text-xs text-slate-400">
-                    请先在上方标记要{actionLabel}的账号
+                    {t(
+                      locale,
+                      `请先在上方标记要${actionLabel}的账号`,
+                      "Select accounts above first"
+                    )}
                   </span>
                 )}
               </div>
@@ -1401,41 +1701,53 @@ export function DashboardApp() {
           <section className="rounded-3xl bg-white border border-slate-200 p-6 sm:p-8 space-y-6 shadow-xs">
             <div className="space-y-1.5">
               <span className="text-xs font-bold text-emerald-600 uppercase tracking-wider">
-                STEP 3 · 跳转即自动开始执行
+                {t(locale, "STEP 3 · 跳转即自动开始执行", "STEP 3 · AUTO-RUN ON X")}
               </span>
               <h2 className="text-lg sm:text-xl font-bold">
-                第三步：自动分批{actionLabel}
+                {t(locale, `第三步：自动分批${actionLabel}`, `Step 3: Auto Batch ${actionLabel}`)}
               </h2>
               <p className="text-xs sm:text-sm text-slate-500">
-                点击下方红色主按钮后，将自动切到 X 页面、自动展开向导并
-                <strong>立即开始自动{actionLabel}</strong>
-                （无需再手动点第二次），每人间隔约 {intervalSec} 秒。
-                {isFollowers
-                  ? " 移除粉丝不会向对方发送任何通知。"
-                  : ""}
+                {locale === "en" ? (
+                  <>
+                    Clicking the red button switches to X, opens the floating wizard, and{" "}
+                    <strong>starts automatically</strong> (~{intervalSec}s per account).
+                    {isFollowers ? " Removed followers are not notified." : ""}
+                  </>
+                ) : (
+                  <>
+                    点击下方红色主按钮后，将自动切到 X 页面、自动展开向导并
+                    <strong>立即开始自动{actionLabel}</strong>
+                    （无需再手动点第二次），每人间隔约 {intervalSec} 秒。
+                    {isFollowers ? " 移除粉丝不会向对方发送任何通知。" : ""}
+                  </>
+                )}
               </p>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="rounded-2xl bg-rose-50/70 border border-rose-200 p-4">
                 <div className="text-xs font-semibold text-rose-800">
-                  已标记{actionLabel}
+                  {t(locale, `已标记${actionLabel}`, `Queued to ${actionLabel}`)}
                 </div>
                 <div className="text-2xl font-black text-rose-600 mt-1">
-                  {stats.toRemove} <span className="text-sm font-normal">人</span>
+                  {stats.toRemove} <span className="text-sm font-normal">{t(locale, "人", "")}</span>
                 </div>
               </div>
               <div className="rounded-2xl bg-emerald-50/70 border border-emerald-200 p-4">
-                <div className="text-xs font-semibold text-emerald-800">24h 防封安全额度</div>
+                <div className="text-xs font-semibold text-emerald-800">
+                  {t(locale, "24h 防封安全额度", "24h Safety Quota")}
+                </div>
                 <div className="text-2xl font-black text-emerald-700 mt-1">
-                  已用 {quota.usedLast24h}{" "}
-                  <span className="text-sm font-normal">/ {dailyCap} 人</span>
+                  {t(locale, `已用 ${quota.usedLast24h}`, `${quota.usedLast24h} used`)}{" "}
+                  <span className="text-sm font-normal">/ {dailyCap}</span>
                 </div>
               </div>
               <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4">
-                <div className="text-xs font-semibold text-slate-600">历史累计已清理</div>
+                <div className="text-xs font-semibold text-slate-600">
+                  {t(locale, "历史累计已清理", "Total Completed")}
+                </div>
                 <div className="text-2xl font-black text-slate-800 mt-1">
-                  {stats.done} <span className="text-sm font-normal">人</span>
+                  {stats.done} <span className="text-sm font-normal">{t(locale, "人", "")}</span>
                 </div>
               </div>
             </div>
@@ -1443,7 +1755,11 @@ export function DashboardApp() {
             {removeQueuePreview.length > 0 ? (
               <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 space-y-2">
                 <div className="text-xs font-bold text-slate-700">
-                  即将{actionLabel}名单预览（前 {Math.min(15, removeQueuePreview.length)} 位）：
+                  {t(
+                    locale,
+                    `即将${actionLabel}名单预览（前 ${Math.min(15, removeQueuePreview.length)} 位）：`,
+                    `Queue preview (first ${Math.min(15, removeQueuePreview.length)}):`
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {removeQueuePreview.slice(0, 15).map((acc) => (
@@ -1456,14 +1772,18 @@ export function DashboardApp() {
                   ))}
                   {removeQueuePreview.length > 15 ? (
                     <span className="px-2.5 py-1 text-xs text-slate-400">
-                      …共 {removeQueuePreview.length} 人
+                      {t(locale, `…共 ${removeQueuePreview.length} 人`, `...${removeQueuePreview.length} total`)}
                     </span>
                   ) : null}
                 </div>
               </div>
             ) : (
               <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-900">
-                当前还没有标记要{actionLabel}的账号，请先返回「第二步」勾选。
+                {t(
+                  locale,
+                  `当前还没有标记要${actionLabel}的账号，请先返回「第二步」勾选。`,
+                  "No accounts queued yet. Go back to Step 2 to select accounts."
+                )}
               </div>
             )}
 
@@ -1474,7 +1794,7 @@ export function DashboardApp() {
                 className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-600 cursor-pointer"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
-                <span>返回第二步调整名单</span>
+                <span>{t(locale, "返回第二步调整名单", "Back to Step 2")}</span>
               </button>
 
               <div className="flex flex-wrap items-center gap-3">
@@ -1484,7 +1804,7 @@ export function DashboardApp() {
                   className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
-                  <span>保存 CSV 备份</span>
+                  <span>{t(locale, "保存 CSV 备份", "Export CSV Backup")}</span>
                 </button>
 
                 <button
@@ -1496,8 +1816,12 @@ export function DashboardApp() {
                   <Rocket className="w-4 h-4" />
                   <span>
                     {quota.exhausted
-                      ? "今日 24h 安全额度已满"
-                      : `前往 X 并自动开始${actionLabel}`}
+                      ? t(locale, "今日 24h 安全额度已满", "24h Safety Cap Reached")
+                      : t(
+                          locale,
+                          `前往 X 并自动开始${actionLabel}`,
+                          `Go to X & Auto ${actionLabel}`
+                        )}
                   </span>
                 </button>
               </div>
@@ -1509,14 +1833,20 @@ export function DashboardApp() {
       <footer className="border-t border-slate-200 bg-white py-3.5 px-6 mt-8">
         <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
           <div className="flex flex-wrap items-center gap-3">
-            <span>X Follow Cleaner Pro · 数据 100% 存储于当前浏览器本地</span>
+            <span>
+              {t(
+                locale,
+                "X Follow Cleaner Pro · 数据 100% 存储于当前浏览器本地",
+                "X Follow Cleaner Pro · 100% Local-First in Your Browser"
+              )}
+            </span>
             <a
               href="https://x.com/CrazyAIAgent"
               target="_blank"
               rel="noreferrer"
               className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-900 font-medium"
             >
-              <span>作者 X：@CrazyAIAgent</span>
+              <span>{t(locale, "作者 X：@CrazyAIAgent", "Author: @CrazyAIAgent")}</span>
               <ExternalLink className="w-3 h-3" />
             </a>
           </div>
@@ -1527,7 +1857,7 @@ export function DashboardApp() {
               className="inline-flex items-center gap-1 text-slate-400 hover:text-rose-600 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>清空当前{listNoun}缓存</span>
+              <span>{t(locale, `清空当前${listNoun}缓存`, `Clear ${listNoun} Cache`)}</span>
             </button>
           ) : null}
         </div>
@@ -1535,6 +1865,7 @@ export function DashboardApp() {
 
       <AiSettingsModal
         open={aiModalOpen}
+        locale={locale}
         onClose={() => setAiModalOpen(false)}
         running={aiRunning}
         progress={aiProgress}

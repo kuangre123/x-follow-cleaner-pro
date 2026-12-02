@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "X Follow Cleaner Pro — 智能取关与粉丝清理助手",
+  "name": "X Follow Cleaner Pro — Following & Follower Manager (中/EN)",
   "short_name": "X Cleaner Pro",
-  "version": "1.6.1",
-  "description": "免复制 cURL 自动导出 X/推特关注与粉丝列表，支持粉丝画像分析、僵尸粉识别、一键移除粉丝、永久白名单、AI 领域分类与安全分批取关。",
+  "version": "1.7.0",
+  "description": "Local-first Chrome/Edge extension (中文/English) to analyze & clean X/Twitter following and followers with 13 categories (incl. Adult/NSFW), mutual whitelist, bot detection & safe batch actions.",
   "permissions": [
     "storage",
     "unlimitedStorage",

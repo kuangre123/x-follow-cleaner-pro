@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   consumeAutoStartUnfollow,
   createMemoryAdapter,
+  DEFAULT_AI_CATEGORIES,
+  getLocale,
   loadDataset,
   loadSchedulerSettings,
   loadUnfollowQueue,
@@ -10,10 +12,12 @@ import {
   restoreFullDatasetFromAccounts,
   saveReviewChanges,
   saveSchedulerSettings,
+  setLocale,
   setStorageAdapter,
   updateWhitelist,
   upsertBaseAccounts
 } from "../src/shared/storage";
+import { localizeCategory } from "../src/shared/i18n";
 import {
   extractBottomCursor,
   extractUsersFromFollowingPayload,
@@ -997,5 +1001,40 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
       after.accounts.filter((a) => a.review_status === "done").map((a) => a.account_id).sort()
     ).toEqual(["200004", "200005"]);
     expect(await loadUnfollowQueue("606001", "following")).toHaveLength(0);
+  });
+
+  it("includes Adult / NSFW default category and supports ZH/EN locale persistence and translation", async () => {
+    expect(DEFAULT_AI_CATEGORIES).toContain("成人 / NSFW");
+
+    expect(
+      classifyAccountWithHeuristics({
+        name: "Luna 18+",
+        screen_name: "luna_vip",
+        bio: "NSFW model · Exclusive content on OnlyFans",
+        followers_count: 15000,
+        following_count: 100,
+        default_profile_image: false
+      }).category
+    ).toBe("成人 / NSFW");
+
+    expect(
+      classifyAccountWithHeuristics({
+        name: "小糖",
+        screen_name: "sugar_pic",
+        bio: "每日分享私房写真与福利姬涩图",
+        followers_count: 8000,
+        following_count: 50,
+        default_profile_image: false
+      }).category
+    ).toBe("成人 / NSFW");
+
+    await setLocale("en");
+    expect(await getLocale()).toBe("en");
+    expect(localizeCategory("成人 / NSFW", "en")).toBe("Adult / NSFW");
+    expect(localizeCategory("Web3 / 加密", "en")).toBe("Web3 / Crypto");
+    expect(localizeCategory("成人 / NSFW", "zh")).toBe("成人 / NSFW");
+
+    await setLocale("zh");
+    expect(await getLocale()).toBe("zh");
   });
 });

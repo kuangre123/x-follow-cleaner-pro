@@ -12,10 +12,12 @@ export const DEFAULT_AI_CATEGORIES = [
   "商业 / 创业",
   "新闻 / 时政",
   "游戏 / 二次元",
+  "成人 / NSFW",
   "福利 / 营销号",
   "生活 / 其他"
 ] as const;
 
+export const ADULT_CATEGORY_NAME = "成人 / NSFW";
 export const SPAM_CATEGORY_NAME = "福利 / 营销号";
 
 interface HeuristicRule {
@@ -26,9 +28,15 @@ interface HeuristicRule {
 
 const HEURISTIC_RULES: HeuristicRule[] = [
   {
-    category: "福利 / 营销号",
+    category: ADULT_CATEGORY_NAME,
     keywords:
-      /\b(giveaway|airdrop hunter|follow back|f4f|dm for promo|shilling|betting|casino|18\+|nsfw|onlyfans)\b|抽奖|福利姬|互关互粉|互粉|有偿推广|商务合作私信|带单|返佣|代投|刷粉|私信领/i,
+      /\b(18\+|nsfw|onlyfans|fansly|porn|xxx|hentai|lewd|erotic|escort|sugar baby|findom|bdsm|fetish|jav|r18|r-18|adult content|camgirl|sex work)\b|成人|福利姬|涩图|色图|色情|约炮|约拍私房|私房写真|丝袜美腿|丝袜控|调教|里番|本子|黄推|开车群|擦边|情色|av女优|无码|黑丝|白丝/i,
+    reasonLabel: "简介命中成人 / NSFW / 18+ 特征词"
+  },
+  {
+    category: SPAM_CATEGORY_NAME,
+    keywords:
+      /\b(giveaway|airdrop hunter|follow back|f4f|dm for promo|shilling|betting|casino)\b|抽奖|互关互粉|互粉|有偿推广|商务合作私信|带单|返佣|代投|刷粉|私信领/i,
     reasonLabel: "简介命中抽奖/互粉/营销推广特征词"
   },
   {

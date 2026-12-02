@@ -4,6 +4,7 @@ import "../styles/global.css";
 import {
   BarChart3,
   ExternalLink,
+  Globe,
   LayoutDashboard,
   ShieldCheck,
   Users
@@ -11,13 +12,17 @@ import {
 import {
   createEmptyDataset,
   getActiveScope,
+  getLocale,
   loadDataset,
   loadUnfollowQueue,
-  setActiveScope
+  setActiveScope,
+  setLocale as persistLocale
 } from "../shared/storage";
+import { detectDefaultLocale, t, type Locale } from "../shared/i18n";
 import type { DatasetSnapshot, ListScope } from "../shared/types";
 
 function PopupApp() {
+  const [locale, setLocaleState] = useState<Locale>(() => detectDefaultLocale());
   const [followingDs, setFollowingDs] = useState<DatasetSnapshot>(() =>
     createEmptyDataset()
   );
@@ -29,10 +34,12 @@ function PopupApp() {
 
   useEffect(() => {
     void (async () => {
-      const [dsFollowing, dsFollowers] = await Promise.all([
+      const [savedLocale, dsFollowing, dsFollowers] = await Promise.all([
+        getLocale(),
         loadDataset("", "following"),
         loadDataset("", "followers")
       ]);
+      setLocaleState(savedLocale);
       setFollowingDs(dsFollowing);
       setFollowersDs(dsFollowers);
 
@@ -52,6 +59,12 @@ function PopupApp() {
       }
     })();
   }, []);
+
+  const handleToggleLocale = async () => {
+    const next: Locale = locale === "zh" ? "en" : "zh";
+    setLocaleState(next);
+    await persistLocale(next);
+  };
 
   const openDashboardWithScope = async (scope?: ListScope) => {
     if (scope) await setActiveScope(scope);
@@ -96,13 +109,19 @@ function PopupApp() {
           </div>
           <div>
             <h1 className="text-sm font-bold tracking-tight">X Follow Cleaner Pro</h1>
-            <p className="text-[11px] text-slate-400">关注清理 · 粉丝画像与移除向导</p>
+            <p className="text-[11px] text-slate-400">
+              {t(locale, "关注清理 · 粉丝画像与移除向导", "Following Cleaner & Follower Analytics")}
+            </p>
           </div>
         </div>
-        <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
-          <ShieldCheck className="w-3 h-3" />
-          <span>白名单 {whitelisted}</span>
-        </span>
+        <button
+          type="button"
+          onClick={() => void handleToggleLocale()}
+          className="inline-flex items-center gap-1 text-[10px] px-2 py-1 rounded-full font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+        >
+          <Globe className="w-3 h-3 text-sky-400" />
+          <span>{locale === "zh" ? "EN" : "中文"}</span>
+        </button>
       </div>
 
       <div className="grid grid-cols-2 gap-2.5 text-xs">
@@ -113,13 +132,15 @@ function PopupApp() {
         >
           <div className="text-slate-400 flex items-center gap-1">
             <Users className="w-3.5 h-3.5 text-sky-400" />
-            <span>我关注的人</span>
+            <span>{t(locale, "我关注的人", "Following")}</span>
           </div>
           <div className="text-lg font-bold mt-1">
-            {followingTotal.toLocaleString("zh-CN")}
+            {followingTotal.toLocaleString(locale === "en" ? "en-US" : "zh-CN")}
           </div>
           <div className="text-[11px] text-slate-400">
-            待取关 <strong className="text-rose-400">{followingQueue}</strong> 人
+            {t(locale, "待取关 ", "Queued ")}
+            <strong className="text-rose-400">{followingQueue}</strong>
+            {t(locale, " 人", "")}
           </div>
         </button>
 
@@ -130,15 +151,32 @@ function PopupApp() {
         >
           <div className="text-slate-400 flex items-center gap-1">
             <BarChart3 className="w-3.5 h-3.5 text-indigo-400" />
-            <span>我的粉丝分析</span>
+            <span>{t(locale, "我的粉丝分析", "Followers")}</span>
           </div>
           <div className="text-lg font-bold mt-1">
-            {followersTotal.toLocaleString("zh-CN")}
+            {followersTotal.toLocaleString(locale === "en" ? "en-US" : "zh-CN")}
           </div>
           <div className="text-[11px] text-slate-400">
-            待移除 <strong className="text-rose-400">{followersQueue}</strong> 人
+            {t(locale, "待移除 ", "Queued ")}
+            <strong className="text-rose-400">{followersQueue}</strong>
+            {t(locale, " 人", "")}
           </div>
         </button>
+      </div>
+
+      <div className="flex items-center justify-between text-[11px] text-slate-400 px-1">
+        <span className="inline-flex items-center gap-1 text-emerald-300">
+          <ShieldCheck className="w-3.5 h-3.5" />
+          <span>{t(locale, `永久白名单保护 ${whitelisted} 人`, `${whitelisted} whitelisted`)}</span>
+        </span>
+        <a
+          href="https://x.com/CrazyAIAgent"
+          target="_blank"
+          rel="noreferrer"
+          className="text-slate-400 hover:text-sky-400"
+        >
+          @CrazyAIAgent
+        </a>
       </div>
 
       <div className="space-y-2 pt-0.5">
@@ -148,7 +186,7 @@ function PopupApp() {
           className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
         >
           <LayoutDashboard className="w-4 h-4" />
-          <span>打开全屏向导工作台</span>
+          <span>{t(locale, "打开全屏向导工作台", "Open Full-Screen Dashboard")}</span>
         </button>
 
         <div className="grid grid-cols-2 gap-2">
@@ -158,7 +196,7 @@ function PopupApp() {
             className="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-medium text-[11px] transition cursor-pointer"
           >
             <ExternalLink className="w-3 h-3" />
-            <span>去 X 关注页</span>
+            <span>{t(locale, "去 X 关注页", "X Following")}</span>
           </button>
           <button
             type="button"
@@ -166,7 +204,7 @@ function PopupApp() {
             className="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-medium text-[11px] transition cursor-pointer"
           >
             <ExternalLink className="w-3 h-3" />
-            <span>去 X 粉丝页</span>
+            <span>{t(locale, "去 X 粉丝页", "X Followers")}</span>
           </button>
         </div>
       </div>
