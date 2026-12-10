@@ -147,9 +147,10 @@ export function parseFollowingTemplateFromRequest(
     return null;
   }
 
-  const match = /\/i\/api\/graphql\/([^/]+)\/(Following|Followers|BlueVerifiedFollowers)(?:\?|$)/.exec(
-    parsedUrl.pathname
-  );
+  const match =
+    /(?:\/i\/api)?\/graphql\/([^/]+)\/(Following|Followers|BlueVerifiedFollowers)(?:\?|$)/.exec(
+      parsedUrl.pathname
+    );
   if (!match) return null;
 
   const queryId = match[1];

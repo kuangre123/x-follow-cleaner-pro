@@ -82,6 +82,8 @@ function createMainWorldRpc(): PageRpcBridge {
   return {
     getAuthState: () => callMain("GET_AUTH_STATE"),
     passiveScrollStep: (args) => callMain("PASSIVE_SCROLL_STEP", args, 20_000),
+    replayCaptured: () => callMain("REPLAY_CAPTURED", {}, 10_000),
+    discoverListTemplate: (args) => callMain("DISCOVER_LIST_TEMPLATE", args, 15_000),
     domUnfollowUser: (args) => callMain("DOM_UNFOLLOW_USER", args, 35_000),
     removeFollower: (args) => callMain("REMOVE_FOLLOWER", args, 35_000),
     fetchFollowingPage: (args) => callMain("FETCH_FOLLOWING_PAGE", args),
@@ -346,6 +348,8 @@ function FloatingPanelApp() {
         void checkDashboardAutoStartTrigger();
       }
     });
+    // Replay any /Following or /Followers GraphQL responses captured during document_start before React mounted!
+    void rpc.replayCaptured?.().catch(() => {});
     void reloadAll();
     void checkDashboardAutoStartTrigger();
 
@@ -466,24 +470,29 @@ function FloatingPanelApp() {
         return;
       }
 
+      // 1. Replay any buffered document_start events first
+      await rpc.replayCaptured?.().catch(() => {});
+      await new Promise((r) => setTimeout(r, 250));
       let tpl = (await loadDataset("", runScope)).captured_template;
 
+      // 2. If still no template, jump to bottom of the list to trigger X's native page-2 request
       if (!tpl) {
         setExportProgress({
           phase: "request",
           message: t(
             locale,
-            `正在进入「${targetPageName}」列表自动捕获接口参数，请稍候 2 秒…`,
-            `Opening your ${targetPageName} page to auto-capture template...`
+            `正在自动滚动触发「${targetPageName}」接口捕获，请稍候…`,
+            `Triggering ${targetPageName} capture automatically...`
           )
         });
         if (rpc.passiveScrollStep) {
           await rpc.passiveScrollStep({
             screenName: authInfo.screenName,
-            scope: runScope
+            scope: runScope,
+            jumpToBottom: true
           });
         }
-        const waitDeadline = Date.now() + 6_500;
+        const waitDeadline = Date.now() + 5_000;
         while (Date.now() < waitDeadline && !ctrl.stopRequested) {
           await new Promise((r) => setTimeout(r, 400));
           tpl = (await loadDataset("", runScope)).captured_template;
@@ -491,12 +500,29 @@ function FloatingPanelApp() {
         }
       }
 
+      // 3. Final fallback: discover live GraphQL queryId & featureSwitches straight from X's cached JS bundle!
+      if (!tpl && rpc.discoverListTemplate) {
+        setExportProgress({
+          phase: "request",
+          message: t(
+            locale,
+            "正在从 X 页面脚本自动解析最新接口参数…",
+            "Discovering live GraphQL parameters from X bundle..."
+          )
+        });
+        const discovered = await rpc.discoverListTemplate({ scope: runScope }).catch(() => null);
+        if (discovered?.template) {
+          await saveCapturedFollowingTemplate(discovered.template);
+          tpl = discovered.template;
+        }
+      }
+
       if (!tpl) {
         throw new Error(
           t(
             locale,
-            `请先进入你的 X「${targetPageName}」列表页并向下轻滑一下以激活采集！`,
-            `Please open your X ${targetPageName} page and scroll slightly to activate capture.`
+            `未能自动捕获接口，请按一次 F5 刷新当前「${targetPageName}」页面后再点开始！`,
+            `Could not capture template. Please press F5 to refresh this ${targetPageName} page and try again.`
           )
         );
       }

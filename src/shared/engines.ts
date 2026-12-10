@@ -42,11 +42,19 @@ export interface PageRpcBridge {
     screenName: string;
     pathname?: string;
   }>;
-  passiveScrollStep?(args: { screenName?: string; scope?: ListScope }): Promise<{
+  passiveScrollStep?(args: {
+    screenName?: string;
+    scope?: ListScope;
+    jumpToBottom?: boolean;
+  }): Promise<{
     onFollowingPage: boolean;
     reachedBottom: boolean;
     rateLimitedOrChallenge?: boolean;
     scrollHeight: number;
+  }>;
+  replayCaptured?(): Promise<{ replayed: number }>;
+  discoverListTemplate?(args: { scope?: ListScope }): Promise<{
+    template: FollowingCaptureTemplate | null;
   }>;
   domUnfollowUser?(args: {
     targetUserId: string;

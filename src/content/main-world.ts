@@ -56,8 +56,16 @@ function headersToRecord(initHeaders?: HeadersInit): Record<string, string> {
 }
 
 function emitToIsolated(type: string, payload: unknown): void {
+  if (type === "FOLLOWING_REQUEST_SEEN" || type === "FOLLOWING_RESPONSE_SEEN") {
+    capturedEventBuffer.push({ type, payload });
+    if (capturedEventBuffer.length > 30) {
+      capturedEventBuffer.shift();
+    }
+  }
   window.postMessage({ source: MAIN_SOURCE, type, payload }, window.location.origin);
 }
+
+const capturedEventBuffer: Array<{ type: string; payload: unknown }> = [];
 
 /**
  * Dispatches realistic pointer + mouse + click sequence with subtle coordinate jitter.
@@ -136,7 +144,7 @@ function resolveLoggedScreenName(): string {
 
   // Tier 2: ARIA-label profile nav link (survives data-testid stripping)
   const ariaProfileLink = document.querySelector<HTMLAnchorElement>(
-    'header nav a[aria-label="Profile" i], header nav a[aria-label="个人资料"], header nav a[aria-label="プロフィール"]'
+    'header nav a[aria-label="Profile" i], header nav a[aria-label="个人资料"], header nav a[aria-label="個人資料"], header nav a[aria-label="プロフィール"]'
   );
   const fromAria = ariaProfileLink?.getAttribute("href")?.replace(/^\//, "").split("/")[0] || "";
   if (fromAria && !RESERVED_X_PATHS.has(fromAria.toLowerCase())) return fromAria;
@@ -202,6 +210,7 @@ function findUnfollowButtonOnPage(
         label.includes(lowerTarget) &&
         (label.startsWith("following ") ||
           label.startsWith("正在关注") ||
+          label.startsWith("正在跟隨") ||
           label.startsWith("フォロー中"))
       ) {
         return btn;
@@ -224,7 +233,7 @@ function findConfirmUnfollowButton(): HTMLElement | null {
   );
   for (const btn of dialogButtons) {
     const txt = (btn.textContent || "").trim();
-    if (/^(unfollow|取消关注|フォロー解除)$/i.test(txt)) {
+    if (/^(unfollow|取消关注|取消跟隨|フォロー解除)$/i.test(txt)) {
       return btn;
     }
   }
@@ -276,41 +285,65 @@ function detectChallengeOrToastLimit(): boolean {
 
 const nativeFetch = window.fetch.bind(window);
 const LIST_GRAPHQL_RE =
-  /\/i\/api\/graphql\/[^/]+\/(Following|Followers|BlueVerifiedFollowers)(?:\?|$)/;
+  /(?:\/i\/api)?\/graphql\/[^/]+\/(Following|Followers|BlueVerifiedFollowers)(?:\?|$)/;
 const REMOVE_FOLLOWER_GRAPHQL_RE =
-  /\/i\/api\/graphql\/([^/]+)\/RemoveFollower(?:\?|$)/;
+  /(?:\/i\/api)?\/graphql\/([^/]+)\/RemoveFollower(?:\?|$)/;
+
+const discoveredOpCache = new Map<
+  string,
+  { queryId: string; featureSwitches: string[] }
+>();
+
+async function discoverGraphqlOperation(
+  operationName: "Following" | "Followers" | "RemoveFollower"
+): Promise<{ queryId: string; featureSwitches: string[] } | null> {
+  if (discoveredOpCache.has(operationName)) {
+    return discoveredOpCache.get(operationName)!;
+  }
+  try {
+    const scripts = Array.from(
+      document.querySelectorAll<HTMLScriptElement>('script[src*="client-web/"]')
+    ).slice(0, 14);
+    const patternA = new RegExp(
+      `queryId:"([A-Za-z0-9_-]+)",operationName:"${operationName}"[^}]*?(?:featureSwitches:\\[([^\\]]*)\\])?`
+    );
+    const patternB = new RegExp(
+      `operationName:"${operationName}"[^}]{0,120}queryId:"([A-Za-z0-9_-]+)"`
+    );
+    for (const s of scripts) {
+      if (!s.src) continue;
+      const r = await nativeFetch(s.src, {
+        method: "GET",
+        credentials: "omit",
+        cache: "force-cache"
+      });
+      if (!r.ok) continue;
+      const js = await r.text();
+      const m = patternA.exec(js) || patternB.exec(js);
+      if (m?.[1]) {
+        const switchesRaw = m[2] || "";
+        const featureSwitches = Array.from(switchesRaw.matchAll(/"([^"]+)"/g)).map(
+          (x) => x[1]
+        );
+        const found = { queryId: m[1], featureSwitches };
+        discoveredOpCache.set(operationName, found);
+        return found;
+      }
+    }
+  } catch {
+    // Ignore bundle scan errors
+  }
+  return null;
+}
 
 let capturedRemoveFollowerQueryId = "";
-let bundleScanAttempted = false;
 
 async function resolveRemoveFollowerQueryId(): Promise<string> {
   if (capturedRemoveFollowerQueryId) return capturedRemoveFollowerQueryId;
-  if (!bundleScanAttempted) {
-    bundleScanAttempted = true;
-    try {
-      const scripts = Array.from(
-        document.querySelectorAll<HTMLScriptElement>('script[src*="client-web/"]')
-      ).slice(0, 8);
-      for (const s of scripts) {
-        if (!s.src) continue;
-        const r = await nativeFetch(s.src, {
-          method: "GET",
-          credentials: "omit",
-          cache: "force-cache"
-        });
-        if (!r.ok) continue;
-        const js = await r.text();
-        const m =
-          /queryId:"([A-Za-z0-9_-]+)",operationName:"RemoveFollower"/.exec(js) ||
-          /operationName:"RemoveFollower"[^}]{0,120}queryId:"([A-Za-z0-9_-]+)"/.exec(js);
-        if (m?.[1]) {
-          capturedRemoveFollowerQueryId = m[1];
-          return capturedRemoveFollowerQueryId;
-        }
-      }
-    } catch {
-      // Ignore bundle scan errors and fall back cleanly
-    }
+  const discovered = await discoverGraphqlOperation("RemoveFollower");
+  if (discovered?.queryId) {
+    capturedRemoveFollowerQueryId = discovered.queryId;
+    return capturedRemoveFollowerQueryId;
   }
   return "QpNfg0kpPRfjROQ_9eOLXA";
 }
@@ -476,6 +509,59 @@ window.addEventListener("message", async (event: MessageEvent) => {
   };
 
   try {
+    if (action === "REPLAY_CAPTURED") {
+      for (const item of capturedEventBuffer) {
+        window.postMessage(
+          { source: MAIN_SOURCE, type: item.type, payload: item.payload },
+          window.location.origin
+        );
+      }
+      reply({ replayed: capturedEventBuffer.length });
+      return;
+    }
+
+    if (action === "DISCOVER_LIST_TEMPLATE") {
+      const loggedUserId = getLoggedTwid();
+      if (!loggedUserId) {
+        reply({ template: null });
+        return;
+      }
+      const scope = payload?.scope === "followers" ? "followers" : "following";
+      const opName = scope === "followers" ? "Followers" : "Following";
+      const discovered = await discoverGraphqlOperation(opName);
+      if (!discovered?.queryId) {
+        reply({ template: null });
+        return;
+      }
+      const featuresObj: Record<string, boolean> = {};
+      for (const key of discovered.featureSwitches) {
+        featuresObj[key] = true;
+      }
+      reply({
+        template: {
+          scope,
+          endpoint: `${window.location.origin}/i/api/graphql/${discovered.queryId}/${opName}`,
+          query_id: discovered.queryId,
+          source_user_id: loggedUserId,
+          variables: {
+            userId: loggedUserId,
+            count: 100,
+            includePromotedContent: false
+          },
+          features:
+            Object.keys(featuresObj).length > 0
+              ? JSON.stringify(featuresObj)
+              : undefined,
+          headers: {
+            authorization: `Bearer ${PUBLIC_BEARER}`
+          },
+          captured_at: new Date().toISOString(),
+          capture_method: "auto_hook"
+        }
+      });
+      return;
+    }
+
     if (action === "GET_AUTH_STATE") {
       const ct0 = readCookie("ct0");
       const loggedUserId = getLoggedTwid();
@@ -520,9 +606,17 @@ window.addEventListener("message", async (event: MessageEvent) => {
       }
 
       const prevScrollY = window.scrollY;
-      const stepPx = Math.round(window.innerHeight * (0.62 + Math.random() * 0.28));
-      window.scrollBy({ top: stepPx, behavior: "smooth" });
-      await waitMs(750 + Math.floor(Math.random() * 450));
+      if (payload?.jumpToBottom) {
+        window.scrollTo({
+          top: document.documentElement.scrollHeight,
+          behavior: "smooth"
+        });
+        await waitMs(900);
+      } else {
+        const stepPx = Math.round(window.innerHeight * (0.62 + Math.random() * 0.28));
+        window.scrollBy({ top: stepPx, behavior: "smooth" });
+        await waitMs(750 + Math.floor(Math.random() * 450));
+      }
 
       // 14% chance of subtle upward glance like a real reader
       if (Math.random() < 0.14 && window.scrollY > 400) {
