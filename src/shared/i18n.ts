@@ -47,6 +47,12 @@ const RULE_TRANSLATIONS_EN: Record<
     description:
       "Add everyone who follows you back to the permanent whitelist so batch unfollow never touches them."
   },
+  dormant_180d: {
+    title: "Inactive 180d+ / Suspended dead accounts",
+    badge: "Dead accounts",
+    description:
+      "Not following you back, not whitelisted, and last posted 180+ days ago (or suspended/deleted)."
+  },
   zero_post_unilateral: {
     title: "One-way + 0-post ghost accounts",
     badge: "Quick clean",

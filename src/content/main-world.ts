@@ -110,6 +110,55 @@ function navigateSpa(pathname: string): void {
   window.dispatchEvent(new PopStateEvent("popstate"));
 }
 
+const RESERVED_X_PATHS = new Set([
+  "home",
+  "explore",
+  "notifications",
+  "messages",
+  "settings",
+  "compose",
+  "search",
+  "i",
+  "jobs",
+  "lists",
+  "bookmarks",
+  "communities",
+  "premium"
+]);
+
+function resolveLoggedScreenName(): string {
+  // Tier 1: classic data-testid (when X hasn't stripped data-testid)
+  const profileAnchor = document.querySelector<HTMLAnchorElement>(
+    'a[data-testid="AppTabBar_Profile_Link"]'
+  );
+  const fromTestId = profileAnchor?.getAttribute("href")?.replace(/^\//, "").split("/")[0] || "";
+  if (fromTestId && !RESERVED_X_PATHS.has(fromTestId.toLowerCase())) return fromTestId;
+
+  // Tier 2: ARIA-label profile nav link (survives data-testid stripping)
+  const ariaProfileLink = document.querySelector<HTMLAnchorElement>(
+    'header nav a[aria-label="Profile" i], header nav a[aria-label="个人资料"], header nav a[aria-label="プロフィール"]'
+  );
+  const fromAria = ariaProfileLink?.getAttribute("href")?.replace(/^\//, "").split("/")[0] || "";
+  if (fromAria && !RESERVED_X_PATHS.has(fromAria.toLowerCase())) return fromAria;
+
+  // Tier 3: Account switcher button text in sidebar header containing "@handle"
+  const headerButtons = document.querySelectorAll<HTMLElement>("header button");
+  for (const btn of headerButtons) {
+    const m = /@([A-Za-z0-9_]{1,15})\b/.exec(btn.textContent || "");
+    if (m?.[1]) return m[1];
+  }
+
+  // Tier 4: Current URL if already on /:handle/(following|followers)
+  const pathMatch = /^\/([A-Za-z0-9_]{1,15})\/(following|followers|verified_followers)\/?$/i.exec(
+    window.location.pathname
+  );
+  if (pathMatch?.[1] && !RESERVED_X_PATHS.has(pathMatch[1].toLowerCase())) {
+    return pathMatch[1];
+  }
+
+  return "";
+}
+
 function findUnfollowButtonOnPage(
   targetUserId: string,
   targetScreenName: string
@@ -141,8 +190,44 @@ function findUnfollowButtonOnPage(
         if (btn) return btn;
       }
     }
+
+    // Fallback when X strips all data-testid attributes: match ARIA label "Following @handle" / "正在关注 @handle"
+    const lowerTarget = `@${targetScreenName.toLowerCase()}`;
+    const ariaBtns = document.querySelectorAll<HTMLElement>(
+      'button[aria-label*="@"]'
+    );
+    for (const btn of ariaBtns) {
+      const label = (btn.getAttribute("aria-label") || "").toLowerCase();
+      if (
+        label.includes(lowerTarget) &&
+        (label.startsWith("following ") ||
+          label.startsWith("正在关注") ||
+          label.startsWith("フォロー中"))
+      ) {
+        return btn;
+      }
+    }
   }
 
+  return null;
+}
+
+function findConfirmUnfollowButton(): HTMLElement | null {
+  const byTestId = document.querySelector<HTMLElement>(
+    '[data-testid="confirmationSheetConfirm"]'
+  );
+  if (byTestId) return byTestId;
+
+  // Fallback when data-testid is stripped: match button text inside confirmation dialog
+  const dialogButtons = document.querySelectorAll<HTMLElement>(
+    '[role="dialog"] button'
+  );
+  for (const btn of dialogButtons) {
+    const txt = (btn.textContent || "").trim();
+    if (/^(unfollow|取消关注|フォロー解除)$/i.test(txt)) {
+      return btn;
+    }
+  }
   return null;
 }
 
@@ -179,8 +264,14 @@ function detectChallengeOrToastLimit(): boolean {
   if (document.querySelector('iframe[src*="arkoselabs"], iframe[title*="challenge" i]')) {
     return true;
   }
-  const toast = document.querySelector('[data-testid="toast"]')?.textContent || "";
-  return /rate limit|try again later|操作过于频繁|稍后再试|上限/i.test(toast);
+  const alerts = document.querySelectorAll('[data-testid="toast"], [role="alert"], [role="status"]');
+  for (const el of alerts) {
+    const txt = el.textContent || "";
+    if (/rate limit|try again later|操作过于频繁|稍后再试|上限/i.test(txt)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const nativeFetch = window.fetch.bind(window);
@@ -388,10 +479,7 @@ window.addEventListener("message", async (event: MessageEvent) => {
     if (action === "GET_AUTH_STATE") {
       const ct0 = readCookie("ct0");
       const loggedUserId = getLoggedTwid();
-      const profileAnchor = document.querySelector<HTMLAnchorElement>(
-        'a[data-testid="AppTabBar_Profile_Link"]'
-      );
-      const screenName = profileAnchor?.getAttribute("href")?.replace(/^\//, "") || "";
+      const screenName = resolveLoggedScreenName();
       reply({
         authenticated: Boolean(ct0 && loggedUserId),
         loggedUserId,
@@ -501,9 +589,7 @@ window.addEventListener("message", async (event: MessageEvent) => {
         const confirmDeadline = Date.now() + 2_500;
         while (Date.now() < confirmDeadline) {
           await waitMs(120);
-          confirmBtn = document.querySelector<HTMLElement>(
-            '[data-testid="confirmationSheetConfirm"]'
-          );
+          confirmBtn = findConfirmUnfollowButton();
           if (confirmBtn) break;
         }
         if (confirmBtn) {

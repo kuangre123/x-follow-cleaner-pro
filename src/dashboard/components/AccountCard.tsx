@@ -200,6 +200,58 @@ export const AccountCard = memo(function AccountCard({
                 : "—"}
             </div>
           </div>
+
+          <div className="min-w-[104px]">
+            <div className="text-[11px] text-slate-400">
+              {t(locale, "最后发推时间", "Last Post")}
+            </div>
+            {account.data_status === "suspended" ? (
+              <div className="font-bold text-rose-600 mt-0.5">
+                {t(locale, "账号已冻结", "Suspended")}
+              </div>
+            ) : account.data_status === "not_found" ? (
+              <div className="font-bold text-rose-600 mt-0.5">
+                {t(locale, "账号不存在", "Not found")}
+              </div>
+            ) : account.data_status === "protected" ? (
+              <div className="font-semibold text-amber-700 mt-0.5">
+                {t(locale, "锁推保护", "Protected")}
+              </div>
+            ) : account.statuses_count === 0 || account.data_status === "empty_timeline" ? (
+              <div className="font-semibold text-amber-700 mt-0.5">
+                {t(locale, "从未发帖", "Never posted")}
+              </div>
+            ) : account.last_post_at ? (
+              <>
+                <div
+                  className={`font-bold mt-0.5 ${
+                    (account.inactive_days ?? 0) >= 180
+                      ? "text-rose-600"
+                      : (account.inactive_days ?? 0) >= 60
+                        ? "text-amber-700"
+                        : "text-emerald-700"
+                  }`}
+                >
+                  {account.inactive_days != null
+                    ? account.inactive_days === 0
+                      ? t(locale, "今天活跃", "Today")
+                      : t(
+                          locale,
+                          `${account.inactive_days} 天前`,
+                          `${account.inactive_days}d ago`
+                        )
+                    : account.last_post_at.slice(0, 10)}
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  {account.last_post_at.slice(0, 10)}
+                </div>
+              </>
+            ) : (
+              <div className="text-slate-400 mt-0.5">
+                {t(locale, "未检测", "Not checked")}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Right: Whitelist Shield + Clear Review Decisions */}

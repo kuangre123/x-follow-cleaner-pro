@@ -418,6 +418,7 @@ export async function runFollowingExport(options: {
 
 export async function runProfileProbe(options: {
   sourceUserId?: string;
+  scope?: ListScope;
   limit?: number;
   intervalMs?: number;
   concurrency?: number;
@@ -428,10 +429,11 @@ export async function runProfileProbe(options: {
   jitterVerifyLease?: boolean;
 }): Promise<DatasetSnapshot> {
   const { controller, onProgress } = options;
-  const dataset = await loadDataset(options.sourceUserId);
+  const scope: ListScope = options.scope === "followers" ? "followers" : "following";
+  const dataset = await loadDataset(options.sourceUserId, scope);
   const sourceUserId = dataset.source_user_id;
   if (!isNumericId(sourceUserId) || dataset.accounts.length === 0) {
-    throw new Error("当前尚无关注列表数据，请先在 X 页面导出关注列表。");
+    throw new Error("当前尚无列表数据，请先在 X 页面采集名单。");
   }
 
   const lease = await acquireTaskLease(

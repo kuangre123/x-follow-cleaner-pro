@@ -20,6 +20,7 @@ export interface FilterCriteria {
     | "done"
     | "skipped";
   sortBy:
+    | "cleanup_priority"
     | "inactive_desc"
     | "inactive_asc"
     | "followers_desc"
@@ -41,8 +42,28 @@ export const DEFAULT_FILTERS: FilterCriteria = {
   whitelistFilter: "all",
   aiCategory: "all",
   reviewFilter: "all",
-  sortBy: "statuses_asc"
+  sortBy: "cleanup_priority"
 };
+
+/**
+ * Computes a composite retention index combining follower count (heavier weight),
+ * total post count, blue verification, and probed inactivity.
+ * Lower score = higher cleanup priority (low posts + low followers float to top,
+ * while official big accounts with few posts but huge followers sink to bottom).
+ */
+export function computeRetentionScore(acc: MergedAccount): number {
+  if (acc.data_status === "suspended" || acc.data_status === "not_found") {
+    return -10;
+  }
+  const followers = Math.max(0, acc.followers_count ?? 0);
+  const posts = Math.max(0, acc.statuses_count ?? 0);
+  let score = Math.log10(followers + 1) * 2.2 + Math.log10(posts + 1) * 1.1;
+  if (acc.is_blue_verified) score += 1.0;
+  if (acc.inactive_days != null && acc.inactive_days > 0) {
+    score -= Math.min(4.5, acc.inactive_days / 180);
+  }
+  return score;
+}
 
 export interface SmartPresetRule {
   id: string;
@@ -61,6 +82,20 @@ export const SMART_PRESET_RULES: SmartPresetRule[] = [
     description: "将所有回关了你的互关账号（Follows You）加入永久白名单，任何批量取关均自动跳过。",
     actionType: "add_whitelist",
     match: (acc) => acc.followed_by && !acc.whitelisted
+  },
+  {
+    id: "dormant_180d",
+    title: "停更超 180 天 / 已冻结死号",
+    badge: "死号识别",
+    description: "对方未回关、非白名单，且探测到超过 180 天未发推，或账号已冻结/不存在。",
+    actionType: "mark_remove",
+    match: (acc) =>
+      !acc.whitelisted &&
+      !acc.followed_by &&
+      acc.review_status !== "done" &&
+      ((acc.inactive_days != null && acc.inactive_days >= 180) ||
+        acc.data_status === "suspended" ||
+        acc.data_status === "not_found")
   },
   {
     id: "zero_post_unilateral",
@@ -409,6 +444,8 @@ export function filterAndSortAccounts(
 
   return filtered.toSorted((a, b) => {
     switch (criteria.sortBy) {
+      case "cleanup_priority":
+        return computeRetentionScore(a) - computeRetentionScore(b);
       case "inactive_asc":
         return (a.inactive_days ?? Infinity) - (b.inactive_days ?? Infinity);
       case "followers_desc":

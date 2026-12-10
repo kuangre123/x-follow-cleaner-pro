@@ -13,6 +13,7 @@ import {
   BarChart3,
   Check,
   CheckCircle2,
+  Clock,
   Coffee,
   Download,
   ExternalLink,
@@ -69,7 +70,9 @@ import {
   filterAndSortAccounts,
   type FilterCriteria,
   getSmartRulesForScope,
+  isAccountChecked,
   isMutualForScope,
+  MAX_PROBE_BATCH_SIZE,
   type SmartPresetRule
 } from "../shared/smart-rules";
 import {
@@ -80,7 +83,7 @@ import {
   type Locale
 } from "../shared/i18n";
 import { runAiClassification } from "../shared/ai-classifier";
-import { TaskController } from "../shared/engines";
+import { runProfileProbe, TaskController } from "../shared/engines";
 import { buildDemoAccounts, buildDemoFollowers } from "../shared/demo-data";
 import { AccountCard } from "./components/AccountCard";
 import { AiSettingsModal } from "./components/AiSettingsModal";
@@ -125,6 +128,11 @@ export function DashboardApp() {
   const [aiRunning, setAiRunning] = useState(false);
   const [aiProgress, setAiProgress] = useState<ProgressUpdate | null>(null);
   const aiCtrlRef = useRef<TaskController | null>(null);
+
+  const [probeRunning, setProbeRunning] = useState(false);
+  const [probeProgress, setProbeProgress] = useState<ProgressUpdate | null>(null);
+  const probeCtrlRef = useRef<TaskController | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const isFollowers = scope === "followers";
@@ -218,6 +226,7 @@ export function DashboardApp() {
     let whitelisted = 0;
     let toRemove = 0;
     let done = 0;
+    let checked = 0;
     const categoryCounts = new Map<string, number>();
     for (const preset of availableCategories) {
       categoryCounts.set(preset, 0);
@@ -231,6 +240,7 @@ export function DashboardApp() {
       if (acc.whitelisted) whitelisted += 1;
       if (acc.review_status === "remove" && !acc.whitelisted) toRemove += 1;
       if (acc.review_status === "done") done += 1;
+      if (isAccountChecked(acc)) checked += 1;
       if (acc.ai_category) {
         categoryCounts.set(
           acc.ai_category,
@@ -246,6 +256,7 @@ export function DashboardApp() {
       whitelisted,
       toRemove,
       done,
+      checked,
       categories: Array.from(categoryCounts.entries())
     };
   }, [accounts, availableCategories, scope]);
@@ -605,6 +616,59 @@ export function DashboardApp() {
     } finally {
       aiCtrlRef.current = null;
       setAiRunning(false);
+    }
+  };
+
+  const handleStartLastPostProbe = async () => {
+    if (!dataset.source_user_id || probeRunning) return;
+    const hasChromeRuntime =
+      typeof chrome !== "undefined" && Boolean(chrome?.runtime?.sendMessage);
+    if (!hasChromeRuntime) {
+      showNotice(
+        t(
+          locale,
+          "请在已安装的 Chrome/Edge 扩展工作台中使用「检测最后发推时间」（需后台免 Cookie 请求）。",
+          "Last-post probing requires the installed Chrome/Edge extension background worker."
+        )
+      );
+      return;
+    }
+
+    const ctrl = new TaskController();
+    probeCtrlRef.current = ctrl;
+    setProbeRunning(true);
+    setProbeProgress({
+      phase: "start",
+      message: t(
+        locale,
+        `正在免 Cookie 探测最后发推时间（本批最多 ${MAX_PROBE_BATCH_SIZE} 人，已检测自动跳过）…`,
+        `Probing last post dates anonymously (up to ${MAX_PROBE_BATCH_SIZE}, skipping checked)...`
+      )
+    });
+
+    try {
+      await runProfileProbe({
+        sourceUserId: dataset.source_user_id,
+        scope,
+        limit: MAX_PROBE_BATCH_SIZE,
+        intervalMs: 900,
+        concurrency: 5,
+        fetcher: async (screenName) => {
+          const res: any = await chrome.runtime.sendMessage({
+            type: "XFC_PROBE_PUBLIC_PROFILE",
+            screenName
+          });
+          return res || { status: 0, error: "No response" };
+        },
+        controller: ctrl,
+        onProgress: setProbeProgress
+      });
+      await reload(scope);
+    } catch (err: any) {
+      setProbeProgress({ phase: "error", message: err?.message || String(err) });
+    } finally {
+      probeCtrlRef.current = null;
+      setProbeRunning(false);
     }
   };
 
@@ -1303,17 +1367,87 @@ export function DashboardApp() {
                     )}
                   </p>
                 </div>
-                {undoStack ? (
-                  <button
-                    type="button"
-                    onClick={handleUndo}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-50 text-sky-700 text-xs font-semibold cursor-pointer"
-                  >
-                    <Undo2 className="w-3.5 h-3.5" />
-                    <span>{t(locale, "撤销上一步", "Undo")}</span>
-                  </button>
-                ) : null}
+                <div className="flex flex-wrap items-center gap-2">
+                  {probeRunning ? (
+                    <button
+                      type="button"
+                      onClick={() => probeCtrlRef.current?.stop()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer"
+                    >
+                      <Clock className="w-3.5 h-3.5 animate-spin" />
+                      <span>{t(locale, "暂停发推时间探测", "Stop Probe")}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={stats.total === 0}
+                      onClick={() => void handleStartLastPostProbe()}
+                      title={t(
+                        locale,
+                        "免 Cookie 匿名获取公开主页最后发推时间（单批最多 200 人，已检测自动跳过，不影响 X 账号安全）",
+                        "Cookie-free anonymous last-post date probe (up to 200 per batch, skips already checked)"
+                      )}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold cursor-pointer disabled:opacity-40"
+                    >
+                      <Clock className="w-3.5 h-3.5 text-amber-600" />
+                      <span>
+                        {stats.checked >= stats.total && stats.total > 0
+                          ? t(
+                              locale,
+                              `已测全部最后发推时间 (${stats.checked}/${stats.total})`,
+                              `All Last Posts Checked (${stats.checked}/${stats.total})`
+                            )
+                          : t(
+                              locale,
+                              `检测最后发推时间 (${stats.checked}/${stats.total})`,
+                              `Check Last Post (${stats.checked}/${stats.total})`
+                            )}
+                      </span>
+                    </button>
+                  )}
+
+                  {undoStack ? (
+                    <button
+                      type="button"
+                      onClick={handleUndo}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-50 text-sky-700 text-xs font-semibold cursor-pointer"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                      <span>{t(locale, "撤销上一步", "Undo")}</span>
+                    </button>
+                  ) : null}
+                </div>
               </div>
+
+              {probeProgress ? (
+                <div className="rounded-xl bg-amber-50/80 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-950 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">{probeProgress.message}</span>
+                    {!probeRunning ? (
+                      <button
+                        type="button"
+                        onClick={() => setProbeProgress(null)}
+                        className="text-amber-700 hover:text-amber-900 font-semibold cursor-pointer shrink-0"
+                      >
+                        {t(locale, "关闭", "Hide")}
+                      </button>
+                    ) : null}
+                  </div>
+                  {probeProgress.batch_total && probeProgress.batch_current != null ? (
+                    <div className="h-1.5 rounded-full bg-amber-200/70 overflow-hidden">
+                      <div
+                        className="h-full bg-amber-600 transition-all"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.round((probeProgress.batch_current / probeProgress.batch_total) * 100)
+                          )}%`
+                        }}
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               {/* 1-Click Smart Rules Row */}
               <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -1440,6 +1574,63 @@ export function DashboardApp() {
 
                   <button
                     type="button"
+                    onClick={() => {
+                      setFilters((p) => ({
+                        ...p,
+                        minInactive: p.minInactive === 180 ? null : 180
+                      }));
+                      setPage(1);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-xl border font-medium cursor-pointer ${
+                      filters.minInactive === 180
+                        ? "bg-rose-600 text-white border-rose-600"
+                        : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                    }`}
+                  >
+                    {t(locale, "180 天+ 未发推", "Inactive 180d+")}
+                  </button>
+
+                  <select
+                    value={filters.sortBy}
+                    aria-label={t(locale, "排序方式", "Sort By")}
+                    onChange={(e) => {
+                      setFilters((p) => ({
+                        ...p,
+                        sortBy: e.target.value as FilterCriteria["sortBy"]
+                      }));
+                      setPage(1);
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-slate-700 font-semibold cursor-pointer"
+                  >
+                    <option value="cleanup_priority">
+                      {t(
+                        locale,
+                        "综合排序：推少+粉少优先",
+                        "Smart: Low Posts + Low Followers"
+                      )}
+                    </option>
+                    <option value="inactive_desc">
+                      {t(locale, "最久未发推优先（死号）", "Longest Inactive First")}
+                    </option>
+                    <option value="inactive_asc">
+                      {t(locale, "最近活跃优先", "Most Recently Active")}
+                    </option>
+                    <option value="statuses_asc">
+                      {t(locale, "总发推数：从少到多", "Posts: Low → High")}
+                    </option>
+                    <option value="followers_asc">
+                      {t(locale, "粉丝数：从少到多", "Followers: Low → High")}
+                    </option>
+                    <option value="followers_desc">
+                      {t(locale, "粉丝数：从多到少", "Followers: High → Low")}
+                    </option>
+                    <option value="name_asc">
+                      {t(locale, "用户名 A → Z", "Handle A → Z")}
+                    </option>
+                  </select>
+
+                  <button
+                    type="button"
                     onClick={() => setShowAdvancedFilters((v) => !v)}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 font-medium cursor-pointer"
                   >
@@ -1521,32 +1712,22 @@ export function DashboardApp() {
                   </label>
                   <label className="space-y-1">
                     <span className="text-slate-500">
-                      {t(locale, "排序方式", "Sort By")}
+                      {t(locale, "至少停更 (天)", "Min Inactive Days")}
                     </span>
-                    <select
-                      value={filters.sortBy}
+                    <input
+                      type="number"
+                      min={0}
+                      value={filters.minInactive ?? ""}
                       onChange={(e) => {
                         setFilters((p) => ({
                           ...p,
-                          sortBy: e.target.value as FilterCriteria["sortBy"]
+                          minInactive: e.target.value === "" ? null : Number(e.target.value)
                         }));
                         setPage(1);
                       }}
-                      className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white"
-                    >
-                      <option value="statuses_asc">
-                        {t(locale, "总发推数：从少到多", "Posts: Low → High")}
-                      </option>
-                      <option value="followers_asc">
-                        {t(locale, "粉丝数：从少到多", "Followers: Low → High")}
-                      </option>
-                      <option value="followers_desc">
-                        {t(locale, "粉丝数：从多到少", "Followers: High → Low")}
-                      </option>
-                      <option value="name_asc">
-                        {t(locale, "用户名 A → Z", "Handle A → Z")}
-                      </option>
-                    </select>
+                      placeholder={t(locale, "如 180", "e.g. 180")}
+                      className="w-full px-3 py-1.5 rounded-xl border border-slate-200"
+                    />
                   </label>
                 </div>
               ) : null}
@@ -1564,7 +1745,8 @@ export function DashboardApp() {
                 filters.query ||
                 filters.zeroPostsOnly ||
                 filters.relationship !== "all" ||
-                filters.maxFollowers != null ? (
+                filters.maxFollowers != null ||
+                filters.minInactive != null ? (
                   <button
                     type="button"
                     onClick={() => {

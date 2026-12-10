@@ -34,6 +34,7 @@ import {
 import { classifyAccountWithHeuristics } from "../src/shared/ai-classifier";
 import {
   computeFollowersAnalytics,
+  computeRetentionScore,
   filterAndSortAccounts,
   DEFAULT_FILTERS,
   FOLLOWER_SMART_PRESET_RULES,
@@ -1039,5 +1040,79 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
 
     await setLocale("zh");
     expect(await getLocale()).toBe("zh");
+  });
+
+  it("ranks low-post + low-follower ghost accounts ahead of low-post high-follower official accounts", () => {
+    const base = {
+      source_user_id: "1",
+      profile_url: "https://x.com/test",
+      avatar_url: "",
+      bio: "",
+      followed_by: false,
+      whitelisted: false,
+      ai_category: "",
+      ai_reason: "",
+      ai_source: "" as const,
+      verified_type: "",
+      following_count: 10,
+      account_created_at: "",
+      protected: false,
+      default_profile_image: false,
+      last_post_at: "",
+      inactive_days: null,
+      last_post_id: "",
+      last_post_url: "",
+      data_status: "" as const,
+      fetched_at: "",
+      review_status: "" as const,
+      unfollow_status: "" as const,
+      unfollowed_at: "",
+      unfollow_http_status: "" as const,
+      unfollow_error: "",
+      unfollow_attempt_count: 0,
+      unfollow_started_at: ""
+    };
+
+    const officialLowPost = {
+      ...base,
+      account_id: "10",
+      screen_name: "dsh_official",
+      name: "Official Big Brand",
+      is_blue_verified: true,
+      followers_count: 350_000,
+      statuses_count: 4
+    };
+    const ghostSmall = {
+      ...base,
+      account_id: "11",
+      screen_name: "ghost_small",
+      name: "Ghost",
+      is_blue_verified: false,
+      followers_count: 5,
+      statuses_count: 2
+    };
+    const suspendedDead = {
+      ...base,
+      account_id: "12",
+      screen_name: "dead_suspended",
+      name: "Dead",
+      is_blue_verified: false,
+      followers_count: 2000,
+      statuses_count: 100,
+      data_status: "suspended" as const
+    };
+
+    expect(computeRetentionScore(ghostSmall)).toBeLessThan(
+      computeRetentionScore(officialLowPost)
+    );
+    const sorted = filterAndSortAccounts(
+      [officialLowPost, ghostSmall, suspendedDead],
+      { ...DEFAULT_FILTERS, sortBy: "cleanup_priority" }
+    );
+    expect(sorted.map((a) => a.screen_name)).toEqual([
+      "dead_suspended",
+      "ghost_small",
+      "dsh_official"
+    ]);
   });
 });
