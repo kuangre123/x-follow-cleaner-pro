@@ -297,7 +297,8 @@ function FloatingPanelApp() {
         const tpl = parseFollowingTemplateFromRequest(
           payload?.url || "",
           payload?.headers || {},
-          "auto_hook"
+          "auto_hook",
+          payload?.loggedUserId || ""
         );
         if (tpl) {
           await saveCapturedFollowingTemplate(tpl);
@@ -310,7 +311,8 @@ function FloatingPanelApp() {
         const tpl = parseFollowingTemplateFromRequest(
           rawUrl,
           payload?.headers || {},
-          "auto_hook"
+          "auto_hook",
+          payload?.loggedUserId || ""
         );
         if (!tpl) return;
         const tplScope: ListScope =
@@ -325,13 +327,17 @@ function FloatingPanelApp() {
           requestHadCursor = false;
         }
 
-        const users = extractUsersFromFollowingPayload(payload?.payload);
+        const users = extractUsersFromFollowingPayload(
+          payload?.payload,
+          tpl.source_user_id
+        );
         const cursor = extractBottomCursor(payload?.payload);
         if (users.length > 0) {
           const endReached = !cursor || cursor.startsWith("0|");
           await upsertBaseAccounts(tpl.source_user_id, users, {
             scope: tplScope,
             captured_template: tpl,
+            source_screen_name: tpl.source_screen_name,
             following_cursor: endReached ? "" : cursor,
             completed_following: endReached ? true : undefined,
             preserveExistingCursor: !requestHadCursor
@@ -472,10 +478,19 @@ function FloatingPanelApp() {
 
       // 1. Replay any buffered document_start events first
       await rpc.replayCaptured?.().catch(() => {});
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 200));
       let tpl = (await loadDataset("", runScope)).captured_template;
 
-      // 2. If still no template, jump to bottom of the list to trigger X's native page-2 request
+      // 2. Instant lookup from Performance Resource Timing / loaded bundles (works immediately for api.x.com Relay URLs!)
+      if (!tpl && rpc.discoverListTemplate) {
+        const discovered = await rpc.discoverListTemplate({ scope: runScope }).catch(() => null);
+        if (discovered?.template) {
+          await saveCapturedFollowingTemplate(discovered.template);
+          tpl = discovered.template;
+        }
+      }
+
+      // 3. If still no template, jump to bottom of the list to trigger X's native page-2 request
       if (!tpl) {
         setExportProgress({
           phase: "request",
@@ -496,24 +511,16 @@ function FloatingPanelApp() {
         while (Date.now() < waitDeadline && !ctrl.stopRequested) {
           await new Promise((r) => setTimeout(r, 400));
           tpl = (await loadDataset("", runScope)).captured_template;
+          if (!tpl && rpc.discoverListTemplate) {
+            const retryDiscovered = await rpc
+              .discoverListTemplate({ scope: runScope })
+              .catch(() => null);
+            if (retryDiscovered?.template) {
+              await saveCapturedFollowingTemplate(retryDiscovered.template);
+              tpl = retryDiscovered.template;
+            }
+          }
           if (tpl) break;
-        }
-      }
-
-      // 3. Final fallback: discover live GraphQL queryId & featureSwitches straight from X's cached JS bundle!
-      if (!tpl && rpc.discoverListTemplate) {
-        setExportProgress({
-          phase: "request",
-          message: t(
-            locale,
-            "正在从 X 页面脚本自动解析最新接口参数…",
-            "Discovering live GraphQL parameters from X bundle..."
-          )
-        });
-        const discovered = await rpc.discoverListTemplate({ scope: runScope }).catch(() => null);
-        if (discovered?.template) {
-          await saveCapturedFollowingTemplate(discovered.template);
-          tpl = discovered.template;
         }
       }
 

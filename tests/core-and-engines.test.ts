@@ -1115,4 +1115,122 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
       "dsh_official"
     ]);
   });
+
+  it("parses X new Relay api.x.com/graphql followersQuery/followingQuery URLs, camelCase users, pageInfo cursors, and excludes owner", async () => {
+    const realRelayFollowersUrl =
+      "https://api.x.com/graphql/IfZSm62KcgxeGkB-XkwtqA/followersQuery?variables=%7B%22screenName%22%3A%22CrazyAIAgent%22%2C%22count%22%3A20%2C%22cursor%22%3Anull%2C%22__relay_internal__pv__timelineuserbioautotranslationrelayprovider%22%3Atrue%7D";
+    const whoToFollowUrl =
+      "https://api.x.com/graphql/uvEjVUb7VaFA_rszYc_YDA/whoToFollowListQuery?variables=%7B%22profileUserId%22%3A%2242866784%22%7D";
+
+    // Must ignore whoToFollowListQuery
+    expect(parseFollowingTemplateFromRequest(whoToFollowUrl, {}, "auto_hook", "777001")).toBeNull();
+
+    // Must parse Relay followersQuery with screenName + fallback loggedUserId
+    const tpl = parseFollowingTemplateFromRequest(
+      realRelayFollowersUrl,
+      {},
+      "auto_hook",
+      "777001"
+    );
+    expect(tpl).not.toBeNull();
+    expect(tpl!.scope).toBe("followers");
+    expect(tpl!.source_user_id).toBe("777001");
+    expect(tpl!.source_screen_name).toBe("CrazyAIAgent");
+    expect(tpl!.endpoint).toBe(
+      "https://api.x.com/graphql/IfZSm62KcgxeGkB-XkwtqA/followersQuery"
+    );
+    expect(tpl!.variables.screenName).toBe("CrazyAIAgent");
+
+    const relayFollowingTpl = parseFollowingTemplateFromRequest(
+      realRelayFollowersUrl.replace("/followersQuery?", "/followingQuery?"),
+      {},
+      "auto_hook",
+      "777001"
+    );
+    expect(relayFollowingTpl?.scope).toBe("following");
+
+    // Extract Relay camelCase user nodes + pageInfo.endCursor, excluding the owner (777001)
+    const relayPayload = {
+      data: {
+        userByScreenName: {
+          __typename: "User",
+          restId: "777001",
+          screenName: "CrazyAIAgent",
+          followers: {
+            edges: [
+              {
+                node: {
+                  __typename: "User",
+                  restId: "88001",
+                  isBlueVerified: true,
+                  core: { screenName: "relay_fan", name: "Relay Fan" },
+                  profileBio: { description: "AI Agent Engineer" },
+                  relationshipPerspectives: { following: true, followedBy: true },
+                  relationshipCounts: { followers: 5200, following: 310 },
+                  tweetCounts: { tweets: 880 }
+                }
+              }
+            ],
+            pageInfo: {
+              endCursor: "RELAY_CUR_2",
+              hasNextPage: true
+            }
+          }
+        }
+      }
+    };
+
+    const extracted = extractUsersFromFollowingPayload(relayPayload, "777001");
+    expect(extracted).toHaveLength(1);
+    expect(extracted[0]).toMatchObject({
+      account_id: "88001",
+      screen_name: "relay_fan",
+      following: true,
+      followed_by: true,
+      is_blue_verified: true,
+      followers_count: 5200,
+      statuses_count: 880
+    });
+    expect(extractBottomCursor(relayPayload)).toBe("RELAY_CUR_2");
+
+    // Verify runFollowingExport preserves Relay screenName + __relay_internal__ variables without injecting userId!
+    const sentVars: Record<string, unknown>[] = [];
+    const relayRpc: PageRpcBridge = {
+      async getAuthState() {
+        return { authenticated: true, loggedUserId: "777001", screenName: "CrazyAIAgent" };
+      },
+      async fetchFollowingPage({ variables }) {
+        sentVars.push(variables);
+        return {
+          ok: true,
+          status: 200,
+          errorText: "",
+          data: {
+            data: {
+              followers: {
+                edges: relayPayload.data.userByScreenName.followers.edges,
+                pageInfo: { endCursor: null, hasNextPage: false }
+              }
+            }
+          }
+        };
+      },
+      async destroyFriendship() {
+        return { ok: true, status: 200, bodyText: "{}" };
+      }
+    };
+
+    const ds = await runFollowingExport({
+      scope: "followers",
+      template: tpl!,
+      rpc: relayRpc,
+      controller: new TaskController(),
+      jitterVerifyLease: false
+    });
+    expect(sentVars[0].screenName).toBe("CrazyAIAgent");
+    expect(sentVars[0].userId).toBeUndefined();
+    expect(sentVars[0].cursor).toBeNull();
+    expect(ds.accounts).toHaveLength(1);
+    expect(ds.completed_following).toBe(true);
+  });
 });

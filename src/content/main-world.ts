@@ -285,9 +285,31 @@ function detectChallengeOrToastLimit(): boolean {
 
 const nativeFetch = window.fetch.bind(window);
 const LIST_GRAPHQL_RE =
-  /(?:\/i\/api)?\/graphql\/[^/]+\/(Following|Followers|BlueVerifiedFollowers)(?:\?|$)/;
+  /(?:\/i\/api)?\/graphql\/([^/]+)\/((?:Following|following|Followers|followers|BlueVerifiedFollowers|VerifiedFollowers|verifiedFollowers|blueVerifiedFollowers)[A-Za-z0-9_]*)(?:\?|$)/;
 const REMOVE_FOLLOWER_GRAPHQL_RE =
   /(?:\/i\/api)?\/graphql\/([^/]+)\/RemoveFollower(?:\?|$)/;
+
+function enrichGraphqlUrlWithPostBody(
+  rawUrl: string,
+  body?: BodyInit | Document | null
+): string {
+  const fullUrl = new URL(rawUrl, window.location.origin);
+  if (fullUrl.searchParams.has("variables") || typeof body !== "string") {
+    return fullUrl.toString();
+  }
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed?.variables && typeof parsed.variables === "object") {
+      fullUrl.searchParams.set("variables", JSON.stringify(parsed.variables));
+    }
+    if (parsed?.features && typeof parsed.features === "object") {
+      fullUrl.searchParams.set("features", JSON.stringify(parsed.features));
+    }
+  } catch {
+    // Not JSON body
+  }
+  return fullUrl.toString();
+}
 
 const discoveredOpCache = new Map<
   string,
@@ -295,7 +317,7 @@ const discoveredOpCache = new Map<
 >();
 
 async function discoverGraphqlOperation(
-  operationName: "Following" | "Followers" | "RemoveFollower"
+  operationName: string
 ): Promise<{ queryId: string; featureSwitches: string[] } | null> {
   if (discoveredOpCache.has(operationName)) {
     return discoveredOpCache.get(operationName)!;
@@ -367,6 +389,7 @@ window.fetch = async function patchedFetch(
 
   const isFollowingGraphql = LIST_GRAPHQL_RE.test(urlStr);
   let capturedHeaders: Record<string, string> = {};
+  let resolvedCapturedUrl = "";
 
   if (isFollowingGraphql) {
     try {
@@ -380,9 +403,11 @@ window.fetch = async function patchedFetch(
       }
       delete capturedHeaders.cookie;
       delete capturedHeaders["x-csrf-token"];
+      resolvedCapturedUrl = enrichGraphqlUrlWithPostBody(urlStr, init?.body);
       emitToIsolated("FOLLOWING_REQUEST_SEEN", {
-        url: new URL(urlStr, window.location.origin).toString(),
-        headers: capturedHeaders
+        url: resolvedCapturedUrl,
+        headers: capturedHeaders,
+        loggedUserId: getLoggedTwid()
       });
     } catch {
       // Never disrupt X's native fetch
@@ -394,12 +419,16 @@ window.fetch = async function patchedFetch(
   if (isFollowingGraphql && response.ok) {
     try {
       const cloned = response.clone();
+      const targetUrl =
+        resolvedCapturedUrl || new URL(urlStr, window.location.origin).toString();
+      const loggedUid = getLoggedTwid();
       cloned
         .json()
         .then((json) => {
           emitToIsolated("FOLLOWING_RESPONSE_SEEN", {
-            url: new URL(urlStr, window.location.origin).toString(),
+            url: targetUrl,
             headers: capturedHeaders,
+            loggedUserId: loggedUid,
             payload: json
           });
         })
@@ -458,17 +487,21 @@ OrigXHR.prototype.setRequestHeader = function (name: string, value: string) {
 OrigXHR.prototype.send = function (body?: Document | XMLHttpRequestBodyInit | null) {
   const meta = xhrMeta.get(this);
   if (meta) {
+    const finalUrl = enrichGraphqlUrlWithPostBody(meta.url, body);
+    const loggedUid = getLoggedTwid();
     emitToIsolated("FOLLOWING_REQUEST_SEEN", {
-      url: meta.url,
-      headers: meta.headers
+      url: finalUrl,
+      headers: meta.headers,
+      loggedUserId: loggedUid
     });
     this.addEventListener("load", () => {
       if (this.status >= 200 && this.status < 300 && this.responseText) {
         try {
           const json = JSON.parse(this.responseText);
           emitToIsolated("FOLLOWING_RESPONSE_SEEN", {
-            url: meta.url,
+            url: finalUrl,
             headers: meta.headers,
+            loggedUserId: loggedUid,
             payload: json
           });
         } catch {
@@ -527,38 +560,90 @@ window.addEventListener("message", async (event: MessageEvent) => {
         return;
       }
       const scope = payload?.scope === "followers" ? "followers" : "following";
-      const opName = scope === "followers" ? "Followers" : "Following";
-      const discovered = await discoverGraphqlOperation(opName);
-      if (!discovered?.queryId) {
-        reply({ template: null });
+
+      // Tier 1: Inspect live Performance Resource entries (catches api.x.com/graphql Relay URLs
+      // complete with all __relay_internal__pv__* variables even if fetch was wrapped late!)
+      try {
+        const resources = performance.getEntriesByType("resource").slice().reverse();
+        for (const entry of resources) {
+          const uStr = entry.name || "";
+          const m = LIST_GRAPHQL_RE.exec(uStr);
+          if (!m) continue;
+          const opName = m[2];
+          const entryScope = /^following/i.test(opName) ? "following" : "followers";
+          if (entryScope !== scope) continue;
+          const parsedUrl = new URL(uStr, window.location.origin);
+          const varsText = parsedUrl.searchParams.get("variables");
+          if (!varsText) continue;
+          const vars = JSON.parse(varsText);
+          const cleanVars = { ...vars };
+          if ("userId" in cleanVars) delete cleanVars.cursor;
+          else cleanVars.cursor = null;
+          reply({
+            template: {
+              scope,
+              endpoint: `${parsedUrl.origin}${parsedUrl.pathname}`,
+              query_id: m[1],
+              source_user_id: String(vars.userId || loggedUserId),
+              source_screen_name: String(vars.screenName || vars.screen_name || "") || undefined,
+              variables: cleanVars,
+              features: parsedUrl.searchParams.get("features") || undefined,
+              field_toggles: parsedUrl.searchParams.get("fieldToggles") || undefined,
+              headers: {
+                authorization: `Bearer ${PUBLIC_BEARER}`
+              },
+              captured_at: new Date().toISOString(),
+              capture_method: "auto_hook"
+            }
+          });
+          return;
+        }
+      } catch {
+        // Continue to Tier 2
+      }
+
+      // Tier 2: Scan loaded script chunks for Relay or Classic operation names
+      const candidateOps =
+        scope === "followers"
+          ? ["followersQuery", "Followers", "verifiedFollowersQuery", "BlueVerifiedFollowers"]
+          : ["followingQuery", "Following"];
+
+      for (const opName of candidateOps) {
+        const discovered = await discoverGraphqlOperation(opName);
+        if (!discovered?.queryId) continue;
+        const isRelay = /Query$/.test(opName);
+        const screenName = resolveLoggedScreenName();
+        const featuresObj: Record<string, boolean> = {};
+        for (const key of discovered.featureSwitches) {
+          featuresObj[key] = true;
+        }
+        reply({
+          template: {
+            scope,
+            endpoint: isRelay
+              ? `https://api.x.com/graphql/${discovered.queryId}/${opName}`
+              : `${window.location.origin}/i/api/graphql/${discovered.queryId}/${opName}`,
+            query_id: discovered.queryId,
+            source_user_id: loggedUserId,
+            source_screen_name: screenName || undefined,
+            variables: isRelay
+              ? { screenName, count: 20, cursor: null }
+              : { userId: loggedUserId, count: 100, includePromotedContent: false },
+            features:
+              !isRelay && Object.keys(featuresObj).length > 0
+                ? JSON.stringify(featuresObj)
+                : undefined,
+            headers: {
+              authorization: `Bearer ${PUBLIC_BEARER}`
+            },
+            captured_at: new Date().toISOString(),
+            capture_method: "auto_hook"
+          }
+        });
         return;
       }
-      const featuresObj: Record<string, boolean> = {};
-      for (const key of discovered.featureSwitches) {
-        featuresObj[key] = true;
-      }
-      reply({
-        template: {
-          scope,
-          endpoint: `${window.location.origin}/i/api/graphql/${discovered.queryId}/${opName}`,
-          query_id: discovered.queryId,
-          source_user_id: loggedUserId,
-          variables: {
-            userId: loggedUserId,
-            count: 100,
-            includePromotedContent: false
-          },
-          features:
-            Object.keys(featuresObj).length > 0
-              ? JSON.stringify(featuresObj)
-              : undefined,
-          headers: {
-            authorization: `Bearer ${PUBLIC_BEARER}`
-          },
-          captured_at: new Date().toISOString(),
-          capture_method: "auto_hook"
-        }
-      });
+
+      reply({ template: null });
       return;
     }
 

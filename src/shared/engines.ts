@@ -300,14 +300,26 @@ export async function runFollowingExport(options: {
         throw new Error(`${listLabel}导出任务锁已失效，已安全停止。`);
       }
 
-      const variables: Record<string, unknown> = {
-        ...template.variables,
-        userId: sourceUserId,
-        count: 100,
-        includePromotedContent: false
-      };
-      if (cursor) variables.cursor = cursor;
-      else delete variables.cursor;
+      const isRelayStyle =
+        ("screenName" in template.variables || "screen_name" in template.variables) &&
+        !("userId" in template.variables);
+
+      const variables: Record<string, unknown> = isRelayStyle
+        ? {
+            ...template.variables,
+            count: Math.max(20, Number(template.variables.count || 20)),
+            cursor: cursor || null
+          }
+        : {
+            ...template.variables,
+            userId: sourceUserId,
+            count: 100,
+            includePromotedContent: false
+          };
+      if (!isRelayStyle) {
+        if (cursor) variables.cursor = cursor;
+        else delete variables.cursor;
+      }
 
       onProgress?.({
         phase: "request",
@@ -361,7 +373,7 @@ export async function runFollowingExport(options: {
         throw rejectErr;
       }
 
-      const incoming = extractUsersFromFollowingPayload(resp.data);
+      const incoming = extractUsersFromFollowingPayload(resp.data, sourceUserId);
       const prevCursor = cursor;
       cursor = extractBottomCursor(resp.data);
       page += 1;

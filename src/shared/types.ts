@@ -87,9 +87,10 @@ export interface MergedAccount
 
 export interface FollowingCaptureTemplate {
   scope?: ListScope;
-  endpoint: string; // e.g. https://x.com/i/api/graphql/{queryId}/Following or /Followers
+  endpoint: string; // e.g. https://x.com/i/api/graphql/{queryId}/Following or https://api.x.com/graphql/{queryId}/followersQuery
   query_id: string;
   source_user_id: string;
+  source_screen_name?: string;
   variables: Record<string, unknown>;
   features?: string;
   field_toggles?: string;

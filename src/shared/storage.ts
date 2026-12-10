@@ -355,7 +355,7 @@ export async function upsertBaseAccounts(
 
   for (const item of incoming) {
     const id = String(item.account_id || "").trim();
-    if (!isNumericId(id)) continue;
+    if (!isNumericId(id) || id === sourceUserId) continue;
     const prev = map.get(id);
     if (!prev) newlyAddedCount += 1;
     map.set(id, {
@@ -401,7 +401,10 @@ export async function upsertBaseAccounts(
   const next: BaseStoreEnvelope = {
     schema_version: "x-follow-cleaner-pro-v4",
     source_user_id: sourceUserId,
-    source_screen_name: meta.source_screen_name ?? existing?.source_screen_name,
+    source_screen_name:
+      meta.source_screen_name ??
+      meta.captured_template?.source_screen_name ??
+      existing?.source_screen_name,
     updated_at: nowIso(),
     completed_following: resolvedCompleted,
     following_cursor: resolvedCursor,

@@ -24,77 +24,159 @@ function walkObject(value: unknown, visitor: (node: Record<string, unknown>) => 
   }
 }
 
+export const LIST_GRAPHQL_PATH_RE =
+  /(?:\/i\/api)?\/graphql\/([^/]+)\/((?:Following|following|Followers|followers|BlueVerifiedFollowers|VerifiedFollowers|verifiedFollowers|blueVerifiedFollowers)[A-Za-z0-9_]*)(?:\?|$)/;
+
 function unwrapUserNode(raw: unknown): Record<string, any> | null {
   let current: any = raw;
   for (let depth = 0; depth < 8; depth += 1) {
     if (!current || typeof current !== "object") return null;
-    if (
-      current.rest_id &&
-      (current.core?.screen_name || current.legacy?.screen_name)
-    ) {
+    const hasId = Boolean(current.rest_id || current.restId);
+    const hasHandle = Boolean(
+      current.core?.screen_name ||
+        current.core?.screenName ||
+        current.legacy?.screen_name ||
+        current.legacy?.screenName ||
+        current.screen_name ||
+        current.screenName
+    );
+    if (hasId && hasHandle) {
       return current;
     }
     current =
       current.user ||
       current.result ||
+      current.node ||
       current.user_results?.result ||
+      current.userResults?.result ||
       null;
   }
   return null;
 }
 
-export function extractUsersFromFollowingPayload(payload: unknown): BaseAccountRecord[] {
+export function extractUsersFromFollowingPayload(
+  payload: unknown,
+  excludeUserId = ""
+): BaseAccountRecord[] {
   const users = new Map<string, BaseAccountRecord>();
+  const skipId = String(excludeUserId || "").trim();
 
   walkObject(payload, (node: any) => {
-    const candidate = node?.user_results?.result ?? (node?.__typename === "User" ? node : null);
+    const candidate =
+      node?.user_results?.result ??
+      node?.userResults?.result ??
+      (node?.__typename === "User" ||
+      ((node?.rest_id || node?.restId) &&
+        (node?.core || node?.legacy || node?.screen_name || node?.screenName))
+        ? node
+        : null);
     if (!candidate) return;
     const user = unwrapUserNode(candidate);
     if (!user) return;
 
-    const accountId = String(user.rest_id || "").trim();
+    const accountId = String(user.rest_id || user.restId || "").trim();
+    if (!isNumericId(accountId) || (skipId && accountId === skipId)) return;
+
     const legacy = user.legacy || {};
     const core = user.core || {};
-    const screenName = String(core.screen_name || legacy.screen_name || "").trim();
-    if (!isNumericId(accountId) || !screenName) return;
+    const screenName = String(
+      core.screen_name ||
+        core.screenName ||
+        legacy.screen_name ||
+        legacy.screenName ||
+        user.screen_name ||
+        user.screenName ||
+        ""
+    ).trim();
+    if (!screenName) return;
 
-    const counts = user.relationship_counts || {};
-    const perspectives = user.relationship_perspectives || {};
-    const tweetCounts = user.tweet_counts || {};
+    const counts = user.relationship_counts || user.relationshipCounts || {};
+    const perspectives =
+      user.relationship_perspectives ||
+      user.relationshipPerspectives ||
+      user.viewer_relationship ||
+      user.viewerRelationship ||
+      {};
+    const tweetCounts = user.tweet_counts || user.tweetCounts || {};
     const avatarUrl = String(
-      user.avatar?.image_url || legacy.profile_image_url_https || ""
+      user.avatar?.image_url ||
+        user.avatar?.imageUrl ||
+        legacy.profile_image_url_https ||
+        legacy.profileImageUrlHttps ||
+        user.profile_image_url_https ||
+        user.profileImageUrlHttps ||
+        ""
     ).replace("_normal.", "_bigger.");
 
     const bio = String(
-      user.profile_bio?.description ?? legacy.description ?? ""
+      user.profile_bio?.description ??
+        user.profileBio?.description ??
+        legacy.description ??
+        user.description ??
+        ""
     ).trim();
 
     const followedBy = Boolean(
-      perspectives.followed_by ?? legacy.followed_by ?? false
+      perspectives.followed_by ??
+        perspectives.followedBy ??
+        legacy.followed_by ??
+        legacy.followedBy ??
+        user.followed_by ??
+        user.followedBy ??
+        false
     );
     const following = Boolean(
-      perspectives.following ?? legacy.following ?? false
+      perspectives.following ??
+        legacy.following ??
+        user.following ??
+        false
     );
 
     const followersCount =
-      counts.followers ?? legacy.followers_count ?? null;
+      counts.followers ??
+      counts.followersCount ??
+      legacy.followers_count ??
+      legacy.followersCount ??
+      user.followers_count ??
+      user.followersCount ??
+      null;
     const followingCount =
-      counts.following ?? legacy.friends_count ?? null;
+      counts.following ??
+      counts.followingCount ??
+      legacy.friends_count ??
+      legacy.friendsCount ??
+      legacy.following_count ??
+      user.friends_count ??
+      user.following_count ??
+      user.followingCount ??
+      null;
     const statusesCount =
-      tweetCounts.tweets ?? legacy.statuses_count ?? null;
+      tweetCounts.tweets ??
+      tweetCounts.statusesCount ??
+      legacy.statuses_count ??
+      legacy.statusesCount ??
+      user.statuses_count ??
+      user.statusesCount ??
+      null;
 
     users.set(accountId, {
       account_id: accountId,
       screen_name: screenName,
-      name: String(core.name || legacy.name || screenName),
+      name: String(core.name || legacy.name || user.name || screenName),
       profile_url: `https://x.com/${screenName}`,
       avatar_url: avatarUrl,
       bio,
       followed_by: followedBy,
       following,
-      is_blue_verified: Boolean(user.is_blue_verified),
+      is_blue_verified: Boolean(
+        user.is_blue_verified ?? user.isBlueVerified ?? legacy.is_blue_verified ?? false
+      ),
       verified_type: String(
-        user.verification?.verified_type || legacy.verified_type || ""
+        user.verification?.verified_type ||
+          user.verification?.verifiedType ||
+          legacy.verified_type ||
+          legacy.verifiedType ||
+          ""
       ),
       followers_count:
         typeof followersCount === "number" ? followersCount : null,
@@ -102,9 +184,24 @@ export function extractUsersFromFollowingPayload(payload: unknown): BaseAccountR
         typeof followingCount === "number" ? followingCount : null,
       statuses_count:
         typeof statusesCount === "number" ? statusesCount : null,
-      account_created_at: String(core.created_at || legacy.created_at || ""),
-      protected: Boolean(user.privacy?.protected ?? legacy.protected ?? false),
-      default_profile_image: Boolean(legacy.default_profile_image ?? false)
+      account_created_at: String(
+        core.created_at ||
+          core.createdAt ||
+          legacy.created_at ||
+          legacy.createdAt ||
+          user.created_at ||
+          ""
+      ),
+      protected: Boolean(
+        user.privacy?.protected ?? legacy.protected ?? user.protected ?? false
+      ),
+      default_profile_image: Boolean(
+        legacy.default_profile_image ??
+          legacy.defaultProfileImage ??
+          user.default_profile_image ??
+          user.defaultProfileImage ??
+          false
+      )
     });
   });
 
@@ -113,6 +210,9 @@ export function extractUsersFromFollowingPayload(payload: unknown): BaseAccountR
 
 export function extractBottomCursor(payload: unknown): string {
   let cursor = "";
+  let relayCursor = "";
+  let relayHasNoNextPage = false;
+
   walkObject(payload, (node: any) => {
     if (
       (node.cursorType === "Bottom" || node.cursor_type === "Bottom") &&
@@ -121,8 +221,36 @@ export function extractBottomCursor(payload: unknown): string {
     ) {
       cursor = node.value;
     }
+
+    if (
+      typeof node.entryId === "string" &&
+      node.entryId.toLowerCase().startsWith("cursor-bottom-") &&
+      typeof node.content?.value === "string" &&
+      node.content.value
+    ) {
+      cursor = node.content.value;
+    }
+
+    const pi = node.pageInfo || node.page_info;
+    if (pi && typeof pi === "object") {
+      const endCur = pi.endCursor ?? pi.end_cursor;
+      if (pi.hasNextPage === false || pi.has_next_page === false) {
+        relayHasNoNextPage = true;
+      } else if (typeof endCur === "string" && endCur) {
+        relayCursor = endCur;
+      }
+    }
+
+    const directCur =
+      node.bottomCursor ?? node.bottom_cursor ?? node.nextCursor ?? node.next_cursor;
+    if (!relayCursor && typeof directCur === "string" && directCur) {
+      relayCursor = directCur;
+    }
   });
-  return cursor;
+
+  if (cursor) return cursor;
+  if (relayHasNoNextPage && !relayCursor) return "";
+  return relayCursor;
 }
 
 const ALLOWED_TEMPLATE_HEADERS = [
@@ -138,7 +266,8 @@ const ALLOWED_TEMPLATE_HEADERS = [
 export function parseFollowingTemplateFromRequest(
   rawUrl: string,
   rawHeaders: Record<string, string> = {},
-  method: "auto_hook" | "manual_curl" = "auto_hook"
+  method: "auto_hook" | "manual_curl" = "auto_hook",
+  fallbackSourceUserId = ""
 ): FollowingCaptureTemplate | null {
   let parsedUrl: URL;
   try {
@@ -147,15 +276,12 @@ export function parseFollowingTemplateFromRequest(
     return null;
   }
 
-  const match =
-    /(?:\/i\/api)?\/graphql\/([^/]+)\/(Following|Followers|BlueVerifiedFollowers)(?:\?|$)/.exec(
-      parsedUrl.pathname
-    );
+  const match = LIST_GRAPHQL_PATH_RE.exec(parsedUrl.pathname);
   if (!match) return null;
 
   const queryId = match[1];
   const opName = match[2];
-  const scope = opName === "Following" ? "following" : "followers";
+  const scope = /^following/i.test(opName) ? "following" : "followers";
   const variablesText = parsedUrl.searchParams.get("variables");
   if (!variablesText) return null;
 
@@ -166,8 +292,12 @@ export function parseFollowingTemplateFromRequest(
     return null;
   }
 
-  const sourceUserId = String(variables.userId || "").trim();
+  const sourceUserId = String(variables.userId || fallbackSourceUserId || "").trim();
   if (!isNumericId(sourceUserId)) return null;
+
+  const sourceScreenName = String(
+    variables.screenName || variables.screen_name || ""
+  ).trim();
 
   const normalizedHeaders: Record<string, string> = {};
   for (const [k, v] of Object.entries(rawHeaders || {})) {
@@ -184,13 +314,18 @@ export function parseFollowingTemplateFromRequest(
   }
 
   const cleanVariables = { ...variables };
-  delete cleanVariables.cursor;
+  if ("userId" in cleanVariables) {
+    delete cleanVariables.cursor;
+  } else {
+    cleanVariables.cursor = null;
+  }
 
   return {
     scope,
     endpoint: `${parsedUrl.origin}${parsedUrl.pathname}`,
     query_id: queryId,
     source_user_id: sourceUserId,
+    source_screen_name: sourceScreenName || undefined,
     variables: cleanVariables,
     features: parsedUrl.searchParams.get("features") || undefined,
     field_toggles: parsedUrl.searchParams.get("fieldToggles") || undefined,
