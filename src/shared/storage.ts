@@ -363,7 +363,13 @@ export async function upsertBaseAccounts(
       ...item,
       account_id: id,
       avatar_url: item.avatar_url || prev?.avatar_url || "",
-      bio: item.bio ?? prev?.bio ?? ""
+      bio: item.bio || prev?.bio || "",
+      is_blue_verified: item.is_blue_verified || Boolean(prev?.is_blue_verified),
+      verified_type: item.verified_type || prev?.verified_type || "",
+      followers_count: item.followers_count ?? prev?.followers_count ?? null,
+      following_count: item.following_count ?? prev?.following_count ?? null,
+      statuses_count: item.statuses_count ?? prev?.statuses_count ?? null,
+      account_created_at: item.account_created_at || prev?.account_created_at || ""
     });
 
     // Zero-post optimization: if X GraphQL already reports 0 tweets, no HTTP probe needed!
@@ -1139,6 +1145,7 @@ export async function acquireTaskLease(
       following: "关注列表导出",
       followers: "粉丝列表导出",
       "profile-probe": "最近推文探测",
+      "metrics-enrich": "粉丝数与发推数补全",
       unfollow: "批量取消关注",
       "remove-follower": "批量移除粉丝",
       "ai-tag": "AI 智能分类"

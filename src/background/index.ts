@@ -86,6 +86,40 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "XFC_FETCH_USER_DETAILS") {
+    const screenName = String(message.screenName || "").trim();
+    (async () => {
+      const xTabs = await chrome.tabs.query({
+        url: ["https://x.com/*", "https://twitter.com/*"]
+      });
+      if (xTabs.length === 0) {
+        sendResponse({ ok: false, status: 0, errorText: "NO_X_TAB" });
+        return;
+      }
+      // Prefer active X tabs first
+      const sortedTabs = [...xTabs].sort((a, b) => Number(Boolean(b.active)) - Number(Boolean(a.active)));
+      for (const tab of sortedTabs) {
+        if (tab.id == null) continue;
+        try {
+          const resp = await chrome.tabs.sendMessage(tab.id, {
+            type: "XFC_RELAY_FETCH_USER_DETAILS",
+            screenName
+          });
+          if (resp && typeof resp === "object") {
+            sendResponse(resp);
+            return;
+          }
+        } catch {
+          // Tab might predate extension reload; try next X tab
+        }
+      }
+      sendResponse({ ok: false, status: 0, errorText: "X_TAB_NEEDS_REFRESH" });
+    })().catch((err) =>
+      sendResponse({ ok: false, status: 0, errorText: err?.message || String(err) })
+    );
+    return true;
+  }
+
   if (message.type === "XFC_PROBE_PUBLIC_PROFILE") {
     const screenName = String(message.screenName || "").trim();
     const controller = new AbortController();

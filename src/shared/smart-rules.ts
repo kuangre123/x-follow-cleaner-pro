@@ -55,6 +55,12 @@ export function computeRetentionScore(acc: MergedAccount): number {
   if (acc.data_status === "suspended" || acc.data_status === "not_found") {
     return -10;
   }
+  const hasCounts = acc.followers_count != null || acc.statuses_count != null;
+  if (!hasCounts && acc.inactive_days == null) {
+    // Accounts whose metrics haven't been enriched yet sort after accounts with known counts,
+    // while still keeping blue-verified accounts lower cleanup priority than unverified ones.
+    return acc.is_blue_verified ? 101 : 100;
+  }
   const followers = Math.max(0, acc.followers_count ?? 0);
   const posts = Math.max(0, acc.statuses_count ?? 0);
   let score = Math.log10(followers + 1) * 2.2 + Math.log10(posts + 1) * 1.1;
@@ -317,6 +323,16 @@ export function computeFollowersAnalytics(
 }
 
 export const MAX_PROBE_BATCH_SIZE = 200;
+export const MAX_METRICS_ENRICH_BATCH_SIZE = 100;
+
+export function needsMetricsEnrichment(
+  acc: Pick<MergedAccount, "followers_count" | "statuses_count" | "data_status">
+): boolean {
+  if (acc.data_status === "suspended" || acc.data_status === "not_found") {
+    return false;
+  }
+  return acc.followers_count == null || acc.statuses_count == null;
+}
 
 /**
  * Returns true if the account has already completed active probing (or was auto-detected as 0-tweets)

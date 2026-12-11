@@ -72,7 +72,9 @@ import {
   getSmartRulesForScope,
   isAccountChecked,
   isMutualForScope,
+  MAX_METRICS_ENRICH_BATCH_SIZE,
   MAX_PROBE_BATCH_SIZE,
+  needsMetricsEnrichment,
   type SmartPresetRule
 } from "../shared/smart-rules";
 import {
@@ -83,7 +85,11 @@ import {
   type Locale
 } from "../shared/i18n";
 import { runAiClassification } from "../shared/ai-classifier";
-import { runProfileProbe, TaskController } from "../shared/engines";
+import {
+  runMetricsEnrichment,
+  runProfileProbe,
+  TaskController
+} from "../shared/engines";
 import { buildDemoAccounts, buildDemoFollowers } from "../shared/demo-data";
 import { AccountCard } from "./components/AccountCard";
 import { AiSettingsModal } from "./components/AiSettingsModal";
@@ -132,6 +138,10 @@ export function DashboardApp() {
   const [probeRunning, setProbeRunning] = useState(false);
   const [probeProgress, setProbeProgress] = useState<ProgressUpdate | null>(null);
   const probeCtrlRef = useRef<TaskController | null>(null);
+
+  const [enrichRunning, setEnrichRunning] = useState(false);
+  const [enrichProgress, setEnrichProgress] = useState<ProgressUpdate | null>(null);
+  const enrichCtrlRef = useRef<TaskController | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -227,6 +237,7 @@ export function DashboardApp() {
     let toRemove = 0;
     let done = 0;
     let checked = 0;
+    let missingMetrics = 0;
     const categoryCounts = new Map<string, number>();
     for (const preset of availableCategories) {
       categoryCounts.set(preset, 0);
@@ -241,6 +252,7 @@ export function DashboardApp() {
       if (acc.review_status === "remove" && !acc.whitelisted) toRemove += 1;
       if (acc.review_status === "done") done += 1;
       if (isAccountChecked(acc)) checked += 1;
+      if (needsMetricsEnrichment(acc)) missingMetrics += 1;
       if (acc.ai_category) {
         categoryCounts.set(
           acc.ai_category,
@@ -257,6 +269,7 @@ export function DashboardApp() {
       toRemove,
       done,
       checked,
+      missingMetrics,
       categories: Array.from(categoryCounts.entries())
     };
   }, [accounts, availableCategories, scope]);
@@ -669,6 +682,61 @@ export function DashboardApp() {
     } finally {
       probeCtrlRef.current = null;
       setProbeRunning(false);
+    }
+  };
+
+  const handleStartMetricsEnrich = async () => {
+    if (!dataset.source_user_id || enrichRunning) return;
+    const hasChromeRuntime =
+      typeof chrome !== "undefined" && Boolean(chrome?.runtime?.sendMessage);
+    if (!hasChromeRuntime) {
+      showNotice(
+        t(
+          locale,
+          "请在已安装的 Chrome/Edge 扩展工作台中使用「补全粉丝数与发推数」。",
+          "Enriching metrics requires the installed Chrome/Edge extension."
+        )
+      );
+      return;
+    }
+
+    const ctrl = new TaskController();
+    enrichCtrlRef.current = ctrl;
+    setEnrichRunning(true);
+    setEnrichProgress({
+      phase: "start",
+      message: t(
+        locale,
+        `正在通过新版 X 接口补全粉丝数、发推数与蓝标（本批最多 ${MAX_METRICS_ENRICH_BATCH_SIZE} 人，已补全自动跳过）…`,
+        `Enriching follower counts, post counts & badges (up to ${MAX_METRICS_ENRICH_BATCH_SIZE}, skipping completed)...`
+      )
+    });
+
+    try {
+      await runMetricsEnrichment({
+        sourceUserId: dataset.source_user_id,
+        scope,
+        limit: MAX_METRICS_ENRICH_BATCH_SIZE,
+        intervalMs: 480,
+        concurrency: 2,
+        priorityAccountIds: filtered.map((a) => a.account_id),
+        fetcher: async (screenName) => {
+          const res: any = await chrome.runtime.sendMessage({
+            type: "XFC_FETCH_USER_DETAILS",
+            screenName
+          });
+          return res || { ok: false, status: 0, data: null, errorText: "NO_X_TAB" };
+        },
+        controller: ctrl,
+        onProgress: setEnrichProgress
+      });
+      await reload(scope);
+    } catch (err: any) {
+      setEnrichProgress({ phase: "error", message: err?.message || String(err) });
+      await reload(scope);
+    } finally {
+      enrichCtrlRef.current = null;
+      setEnrichRunning(false);
     }
   };
 
@@ -1339,6 +1407,99 @@ export function DashboardApp() {
                     `${stats.whitelisted} accounts are permanently whitelisted and protected from bulk actions.`
                   )}
                 </span>
+              </div>
+            ) : null}
+
+            {/* Missing Metrics Enrichment Banner (for X's new Relay frontend which omits counts in list items) */}
+            {stats.missingMetrics > 0 || enrichRunning || enrichProgress ? (
+              <div className="rounded-2xl bg-sky-50 border border-sky-200 p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 text-xs sm:text-sm text-sky-950">
+                    <BarChart3 className="w-5 h-5 text-sky-600 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-bold">
+                        {stats.missingMetrics > 0
+                          ? t(
+                              locale,
+                              `有 ${stats.missingMetrics} 个账号缺少粉丝数与总发推数（新版 X 列表接口默认隐藏）`,
+                              `${stats.missingMetrics} accounts are missing follower & post counts (omitted by new X list API)`
+                            )
+                          : t(
+                              locale,
+                              "粉丝数与总发推数补全完成！",
+                              "Follower & post counts enriched!"
+                            )}
+                      </div>
+                      <p className="text-[11px] sm:text-xs text-sky-800/90 mt-0.5">
+                        {t(
+                          locale,
+                          `可点击右侧按每批 ${MAX_METRICS_ENRICH_BATCH_SIZE} 人安全补全粉丝数、发推数与蓝标认证（自动跳过已补全，优先补全当前筛选列表；请保持任意一个 x.com 标签页处于登录打开状态）。`,
+                          `Enrich in safe batches of ${MAX_METRICS_ENRICH_BATCH_SIZE} (auto-skips completed, prioritizes current filtered view, also fills verified badges; keep any logged-in x.com tab open).`
+                        )}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {enrichRunning ? (
+                      <button
+                        type="button"
+                        onClick={() => enrichCtrlRef.current?.stop()}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold cursor-pointer"
+                      >
+                        <Clock className="w-3.5 h-3.5 animate-spin" />
+                        <span>{t(locale, "暂停补全", "Stop Enriching")}</span>
+                      </button>
+                    ) : stats.missingMetrics > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleStartMetricsEnrich()}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold cursor-pointer shadow-xs"
+                      >
+                        <BarChart3 className="w-3.5 h-3.5" />
+                        <span>
+                          {t(
+                            locale,
+                            `补全粉丝数与发推数（每次 ${Math.min(MAX_METRICS_ENRICH_BATCH_SIZE, stats.missingMetrics)} 人）`,
+                            `Enrich Metrics (${Math.min(MAX_METRICS_ENRICH_BATCH_SIZE, stats.missingMetrics)} batch)`
+                          )}
+                        </span>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {enrichProgress ? (
+                  <div className="rounded-xl bg-white/85 border border-sky-200/80 px-3.5 py-2.5 text-xs text-sky-950 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium">{enrichProgress.message}</span>
+                      {!enrichRunning ? (
+                        <button
+                          type="button"
+                          onClick={() => setEnrichProgress(null)}
+                          className="text-sky-700 hover:text-sky-900 font-semibold cursor-pointer shrink-0"
+                        >
+                          {t(locale, "关闭", "Hide")}
+                        </button>
+                      ) : null}
+                    </div>
+                    {enrichProgress.batch_total && enrichProgress.batch_current != null ? (
+                      <div className="h-1.5 rounded-full bg-sky-100 overflow-hidden">
+                        <div
+                          className="h-full bg-sky-600 transition-all"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.round(
+                                (enrichProgress.batch_current / enrichProgress.batch_total) * 100
+                              )
+                            )}%`
+                          }}
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             ) : null}
 

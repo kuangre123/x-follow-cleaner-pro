@@ -24,6 +24,39 @@ function walkObject(value: unknown, visitor: (node: Record<string, unknown>) => 
   }
 }
 
+function toNonNegInt(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return Math.floor(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+  }
+  return null;
+}
+
+function toIsoDate(value: unknown): string {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? "" : d.toISOString();
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    if (/^\d{10,13}$/.test(trimmed)) {
+      const num = Number(trimmed);
+      const ms = trimmed.length === 10 ? num * 1000 : num;
+      const d = new Date(ms);
+      return Number.isNaN(d.getTime()) ? "" : d.toISOString();
+    }
+    return trimmed;
+  }
+  return "";
+}
+
 export const LIST_GRAPHQL_PATH_RE =
   /(?:\/i\/api)?\/graphql\/([^/]+)\/((?:Following|following|Followers|followers|BlueVerifiedFollowers|VerifiedFollowers|verifiedFollowers|blueVerifiedFollowers)[A-Za-z0-9_]*)(?:\?|$)/;
 
@@ -119,6 +152,8 @@ export function extractUsersFromFollowingPayload(
     const followedBy = Boolean(
       perspectives.followed_by ??
         perspectives.followedBy ??
+        user.is_followed_by ??
+        user.isFollowedBy ??
         legacy.followed_by ??
         legacy.followedBy ??
         user.followed_by ??
@@ -127,37 +162,45 @@ export function extractUsersFromFollowingPayload(
     );
     const following = Boolean(
       perspectives.following ??
+        user.is_following ??
+        user.isFollowing ??
         legacy.following ??
         user.following ??
         false
     );
 
-    const followersCount =
+    const followersCount = toNonNegInt(
       counts.followers ??
-      counts.followersCount ??
-      legacy.followers_count ??
-      legacy.followersCount ??
-      user.followers_count ??
-      user.followersCount ??
-      null;
-    const followingCount =
+        counts.followersCount ??
+        counts.followers_count ??
+        legacy.followers_count ??
+        legacy.followersCount ??
+        user.followers_count ??
+        user.followersCount ??
+        null
+    );
+    const followingCount = toNonNegInt(
       counts.following ??
-      counts.followingCount ??
-      legacy.friends_count ??
-      legacy.friendsCount ??
-      legacy.following_count ??
-      user.friends_count ??
-      user.following_count ??
-      user.followingCount ??
-      null;
-    const statusesCount =
+        counts.followingCount ??
+        counts.following_count ??
+        legacy.friends_count ??
+        legacy.friendsCount ??
+        legacy.following_count ??
+        user.friends_count ??
+        user.following_count ??
+        user.followingCount ??
+        null
+    );
+    const statusesCount = toNonNegInt(
       tweetCounts.tweets ??
-      tweetCounts.statusesCount ??
-      legacy.statuses_count ??
-      legacy.statusesCount ??
-      user.statuses_count ??
-      user.statusesCount ??
-      null;
+        tweetCounts.statusesCount ??
+        tweetCounts.statuses_count ??
+        legacy.statuses_count ??
+        legacy.statusesCount ??
+        user.statuses_count ??
+        user.statusesCount ??
+        null
+    );
 
     users.set(accountId, {
       account_id: accountId,
@@ -169,7 +212,12 @@ export function extractUsersFromFollowingPayload(
       followed_by: followedBy,
       following,
       is_blue_verified: Boolean(
-        user.is_blue_verified ?? user.isBlueVerified ?? legacy.is_blue_verified ?? false
+        user.verification?.is_blue_verified ??
+          user.verification?.isBlueVerified ??
+          user.is_blue_verified ??
+          user.isBlueVerified ??
+          legacy.is_blue_verified ??
+          false
       ),
       verified_type: String(
         user.verification?.verified_type ||
@@ -178,20 +226,18 @@ export function extractUsersFromFollowingPayload(
           legacy.verifiedType ||
           ""
       ),
-      followers_count:
-        typeof followersCount === "number" ? followersCount : null,
-      following_count:
-        typeof followingCount === "number" ? followingCount : null,
-      statuses_count:
-        typeof statusesCount === "number" ? statusesCount : null,
-      account_created_at: String(
-        core.created_at ||
-          core.createdAt ||
-          legacy.created_at ||
-          legacy.createdAt ||
-          user.created_at ||
-          ""
-      ),
+      followers_count: followersCount,
+      following_count: followingCount,
+      statuses_count: statusesCount,
+      account_created_at:
+        toIsoDate(core.created_at) ||
+        toIsoDate(core.createdAt) ||
+        toIsoDate(core.created_at_ms) ||
+        toIsoDate(core.createdAtMs) ||
+        toIsoDate(legacy.created_at) ||
+        toIsoDate(legacy.createdAt) ||
+        toIsoDate(user.created_at) ||
+        "",
       protected: Boolean(
         user.privacy?.protected ?? legacy.protected ?? user.protected ?? false
       ),
@@ -208,6 +254,26 @@ export function extractUsersFromFollowingPayload(
   return Array.from(users.values());
 }
 
+export function extractSingleUserFromPayload(payload: unknown): {
+  user: BaseAccountRecord | null;
+  unavailableStatus?: "suspended" | "not_found";
+} {
+  const users = extractUsersFromFollowingPayload(payload);
+  if (users.length > 0) {
+    return { user: users[0] };
+  }
+
+  let unavailableStatus: "suspended" | "not_found" | undefined;
+  walkObject(payload, (node: any) => {
+    if (unavailableStatus) return;
+    if (node?.__typename === "UserUnavailable") {
+      const reasonText = String(node.reason || node.message || "").toLowerCase();
+      unavailableStatus = reasonText.includes("suspend") ? "suspended" : "not_found";
+    }
+  });
+  return { user: null, unavailableStatus };
+}
+
 export function extractBottomCursor(payload: unknown): string {
   let cursor = "";
   let relayCursor = "";
@@ -222,9 +288,14 @@ export function extractBottomCursor(payload: unknown): string {
       cursor = node.value;
     }
 
+    const entryIdStr =
+      typeof node.entryId === "string"
+        ? node.entryId
+        : typeof node.entry_id === "string"
+          ? node.entry_id
+          : "";
     if (
-      typeof node.entryId === "string" &&
-      node.entryId.toLowerCase().startsWith("cursor-bottom-") &&
+      entryIdStr.toLowerCase().startsWith("cursor-bottom-") &&
       typeof node.content?.value === "string" &&
       node.content.value
     ) {

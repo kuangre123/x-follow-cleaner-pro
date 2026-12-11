@@ -288,6 +288,62 @@ const LIST_GRAPHQL_RE =
   /(?:\/i\/api)?\/graphql\/([^/]+)\/((?:Following|following|Followers|followers|BlueVerifiedFollowers|VerifiedFollowers|verifiedFollowers|blueVerifiedFollowers)[A-Za-z0-9_]*)(?:\?|$)/;
 const REMOVE_FOLLOWER_GRAPHQL_RE =
   /(?:\/i\/api)?\/graphql\/([^/]+)\/RemoveFollower(?:\?|$)/;
+const USER_BY_SCREEN_NAME_RE =
+  /(?:\/i\/api)?\/graphql\/([^/]+)\/UserByScreenName(?:\?|$)/i;
+const DEFAULT_RELAY_USER_BY_SCREEN_NAME_QUERY_ID = "3RyYnwu-d2G4Ohnswl82Vw";
+
+let capturedUserByScreenName: {
+  endpoint: string;
+  baseVariables: Record<string, unknown>;
+} | null = null;
+
+function rememberUserByScreenNameUrl(rawUrl: string): void {
+  const m = USER_BY_SCREEN_NAME_RE.exec(rawUrl);
+  if (!m) return;
+  try {
+    const u = new URL(rawUrl, window.location.origin);
+    const varsText = u.searchParams.get("variables");
+    const vars = varsText ? JSON.parse(varsText) : {};
+    if (vars && typeof vars === "object") {
+      const cleaned: Record<string, unknown> = { ...vars };
+      delete cleaned.screenName;
+      delete cleaned.screen_name;
+      cleaned.withIdentity = true;
+      capturedUserByScreenName = {
+        endpoint: `${u.origin}${u.pathname}`,
+        baseVariables: cleaned
+      };
+    }
+  } catch {
+    // Ignore malformed query string
+  }
+}
+
+function resolveUserByScreenNameTemplate(): {
+  endpoint: string;
+  baseVariables: Record<string, unknown>;
+} {
+  if (capturedUserByScreenName) return capturedUserByScreenName;
+  try {
+    const resources = performance.getEntriesByType("resource").slice().reverse();
+    for (const entry of resources) {
+      if (USER_BY_SCREEN_NAME_RE.test(entry.name || "")) {
+        rememberUserByScreenNameUrl(entry.name);
+        if (capturedUserByScreenName) return capturedUserByScreenName;
+      }
+    }
+  } catch {
+    // Ignore performance buffer errors
+  }
+  return {
+    endpoint: `https://api.x.com/graphql/${DEFAULT_RELAY_USER_BY_SCREEN_NAME_QUERY_ID}/UserByScreenName`,
+    baseVariables: {
+      withIdentity: true,
+      __relay_internal__pv__xclientsfeaturesappviewercansendmoneyrelayprovider: false,
+      __relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider: true
+    }
+  };
+}
 
 function enrichGraphqlUrlWithPostBody(
   rawUrl: string,
@@ -386,6 +442,9 @@ window.fetch = async function patchedFetch(
   if (rmMatch?.[1]) {
     capturedRemoveFollowerQueryId = rmMatch[1];
   }
+  if (USER_BY_SCREEN_NAME_RE.test(urlStr)) {
+    rememberUserByScreenNameUrl(urlStr);
+  }
 
   const isFollowingGraphql = LIST_GRAPHQL_RE.test(urlStr);
   let capturedHeaders: Record<string, string> = {};
@@ -463,6 +522,9 @@ OrigXHR.prototype.open = function (
   const rmMatch = REMOVE_FOLLOWER_GRAPHQL_RE.exec(urlStr);
   if (rmMatch?.[1]) {
     capturedRemoveFollowerQueryId = rmMatch[1];
+  }
+  if (USER_BY_SCREEN_NAME_RE.test(urlStr)) {
+    rememberUserByScreenNameUrl(urlStr);
   }
   if (LIST_GRAPHQL_RE.test(urlStr)) {
     xhrMeta.set(this, {
@@ -970,6 +1032,63 @@ window.addEventListener("message", async (event: MessageEvent) => {
           ok: unblockResp.ok,
           status: unblockResp.ok ? 200 : unblockResp.status,
           bodyText: unblockText.slice(0, 400)
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      return;
+    }
+
+    if (action === "FETCH_USER_DETAILS") {
+      const ct0 = readCookie("ct0");
+      if (!ct0) {
+        reply({ ok: false, status: 401, data: null, errorText: "NO_AUTH" });
+        return;
+      }
+      const screenName = String(payload?.screenName || "").trim();
+      if (!screenName) {
+        reply({ ok: false, status: 400, data: null, errorText: "Missing screenName" });
+        return;
+      }
+
+      const tpl = resolveUserByScreenNameTemplate();
+      const variables: Record<string, unknown> = {
+        ...tpl.baseVariables,
+        screenName,
+        withIdentity: true
+      };
+
+      const url = new URL(tpl.endpoint, window.location.origin);
+      url.searchParams.set("variables", JSON.stringify(variables));
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20_000);
+      try {
+        const resp = await nativeFetch(url.toString(), {
+          method: "GET",
+          credentials: "include",
+          headers: {
+            accept: "*/*",
+            authorization: `Bearer ${PUBLIC_BEARER}`,
+            "x-csrf-token": ct0,
+            "x-twitter-active-user": "yes",
+            "x-twitter-auth-type": "OAuth2Session",
+            "x-twitter-client-language": document.documentElement.lang || "zh-cn"
+          },
+          signal: controller.signal
+        });
+        const text = await resp.text();
+        let data: unknown = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = null;
+        }
+        reply({
+          ok: resp.ok,
+          status: resp.status,
+          data,
+          errorText: resp.ok ? "" : text.slice(0, 300)
         });
       } finally {
         clearTimeout(timer);

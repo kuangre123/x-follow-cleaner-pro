@@ -26,8 +26,18 @@ import {
   upsertBaseAccounts
 } from "./storage";
 import { isNumericId, nowIso, sleep } from "./utils";
-import { extractBottomCursor, extractUsersFromFollowingPayload } from "./x-parser";
-import { isAccountChecked, isMutualForScope, MAX_PROBE_BATCH_SIZE } from "./smart-rules";
+import {
+  extractBottomCursor,
+  extractSingleUserFromPayload,
+  extractUsersFromFollowingPayload
+} from "./x-parser";
+import {
+  isAccountChecked,
+  isMutualForScope,
+  MAX_METRICS_ENRICH_BATCH_SIZE,
+  MAX_PROBE_BATCH_SIZE,
+  needsMetricsEnrichment
+} from "./smart-rules";
 import {
   computeCoffeeBreakMs,
   computeHumanizedDelayMs,
@@ -87,6 +97,12 @@ export interface PageRpcBridge {
     data: unknown;
     errorText: string;
   }>;
+  fetchUserDetails?(args: { screenName: string }): Promise<{
+    ok: boolean;
+    status: number;
+    data: unknown;
+    errorText: string;
+  }>;
   destroyFriendship(args: {
     targetUserId: string;
     expectedSourceUserId: string;
@@ -102,6 +118,13 @@ export type ProfileProbeFetcher = (screenName: string) => Promise<{
   status: number;
   record?: ProbeRecord;
   error?: string;
+}>;
+
+export type UserDetailsFetcher = (screenName: string) => Promise<{
+  ok: boolean;
+  status: number;
+  data: unknown;
+  errorText?: string;
 }>;
 
 function parseDestroyErrorSummary(bodyText: string): string {
@@ -624,7 +647,255 @@ export async function runProfileProbe(options: {
       sourceUserId
     );
 
-    return loadDataset(sourceUserId);
+    return loadDataset(sourceUserId, scope);
+  } finally {
+    await releaseTaskLease(lease);
+  }
+}
+
+/**
+ * Batch-enriches missing follower/following/post counts, verified badges, and account creation dates
+ * for accounts collected from X's new Relay frontend (whose list endpoint omits numeric counts).
+ * Automatically skips accounts that already have counts and caps each run to protect against 429s.
+ */
+export async function runMetricsEnrichment(options: {
+  sourceUserId?: string;
+  scope?: ListScope;
+  limit?: number;
+  intervalMs?: number;
+  concurrency?: number;
+  priorityAccountIds?: string[];
+  fetcher: UserDetailsFetcher;
+  controller: TaskController;
+  onProgress?: (u: ProgressUpdate) => void;
+  jitterVerifyLease?: boolean;
+}): Promise<{
+  enriched: number;
+  unavailable: number;
+  failed: number;
+  remainingMissing: number;
+  dataset: DatasetSnapshot;
+}> {
+  const { controller, onProgress } = options;
+  const scope: ListScope = options.scope === "followers" ? "followers" : "following";
+  const dataset = await loadDataset(options.sourceUserId, scope);
+  const sourceUserId = dataset.source_user_id;
+  if (!isNumericId(sourceUserId) || dataset.accounts.length === 0) {
+    throw new Error("当前尚无列表数据，请先在 X 页面采集名单。");
+  }
+
+  const lease = await acquireTaskLease(
+    sourceUserId,
+    "metrics-enrich",
+    90_000,
+    options.jitterVerifyLease ?? true
+  );
+
+  const requestedLimit = Number(options.limit || MAX_METRICS_ENRICH_BATCH_SIZE);
+  const limit =
+    requestedLimit > 0
+      ? Math.min(MAX_METRICS_ENRICH_BATCH_SIZE, requestedLimit)
+      : MAX_METRICS_ENRICH_BATCH_SIZE;
+  const intervalMs = Math.max(250, Number(options.intervalMs || 480));
+  const concurrency = Math.min(3, Math.max(1, Number(options.concurrency || 2)));
+
+  const missingAll = dataset.accounts.filter((acc) => needsMetricsEnrichment(acc));
+  const priorityOrder = new Map<string, number>();
+  (options.priorityAccountIds || []).forEach((id, idx) => {
+    if (!priorityOrder.has(id)) priorityOrder.set(id, idx);
+  });
+
+  const sortedMissing =
+    priorityOrder.size > 0
+      ? [...missingAll].sort((a, b) => {
+          const pa = priorityOrder.has(a.account_id)
+            ? priorityOrder.get(a.account_id)!
+            : Number.MAX_SAFE_INTEGER;
+          const pb = priorityOrder.has(b.account_id)
+            ? priorityOrder.get(b.account_id)!
+            : Number.MAX_SAFE_INTEGER;
+          return pa - pb;
+        })
+      : missingAll;
+
+  const targets = sortedMissing.slice(0, limit);
+  const alreadyHaveMetrics = dataset.accounts.length - missingAll.length;
+  const overallTotal = dataset.accounts.length;
+
+  let enriched = 0;
+  let unavailable = 0;
+  let failed = 0;
+  let batchDone = 0;
+  let nextIdx = 0;
+  let fatalError: Error | null = null;
+  let accountBuffer: import("./types").BaseAccountRecord[] = [];
+  let probeBuffer: Array<{ account_id: string } & Partial<ProbeRecord>> = [];
+
+  const flushBuffers = async () => {
+    const accChunk = accountBuffer;
+    const probeChunk = probeBuffer;
+    accountBuffer = [];
+    probeBuffer = [];
+    if (accChunk.length > 0) {
+      await upsertBaseAccounts(sourceUserId, accChunk, {
+        scope,
+        preserveExistingCursor: true
+      });
+    }
+    if (probeChunk.length > 0) {
+      await saveProbeResults(sourceUserId, probeChunk);
+    }
+    await heartbeatTaskLease(lease);
+  };
+
+  try {
+    onProgress?.({
+      phase: targets.length ? "start" : "complete",
+      message: targets.length
+        ? `正在分批补全粉丝数、发推数与蓝标（本批 ${targets.length} 人，已跳过 ${alreadyHaveMetrics} 人）…`
+        : `全部 ${overallTotal} 位账号均已有粉丝数与发推数，无需补全！`,
+      current: alreadyHaveMetrics,
+      total: overallTotal,
+      batch_current: 0,
+      batch_total: targets.length
+    });
+
+    const worker = async (slot: number) => {
+      if (slot > 0) {
+        await controller.waitInterruptible(slot * 260);
+      }
+      while (!controller.stopRequested && !fatalError) {
+        const idx = nextIdx++;
+        if (idx >= targets.length) return;
+        const target = targets[idx];
+
+        const res = await options.fetcher(target.screen_name);
+
+        if (res.errorText === "NO_X_TAB") {
+          fatalError = new Error(
+            "未检测到已打开的 x.com 页面，请先在浏览器打开任意 X 页面并保持登录状态后再点补全。"
+          );
+          return;
+        }
+        if (res.errorText === "X_TAB_NEEDS_REFRESH") {
+          fatalError = new Error(
+            "检测到你刚刚更新了扩展：请先刷新一下已打开的 x.com 页面，再点「补全粉丝数与发推数」。"
+          );
+          return;
+        }
+        if (res.status === 401 || res.errorText === "NO_AUTH") {
+          fatalError = new Error("未检测到 X 登录态，请先在 x.com 登录账号后再点补全。");
+          return;
+        }
+        if (res.status === 429) {
+          fatalError = new Error(
+            `X 接口触发临时限流 (HTTP 429)，已自动保存本批成功补全的 ${enriched} 人数据，稍等 5-15 分钟再点继续即可！`
+          );
+          return;
+        }
+
+        let summaryText = "";
+        if (res.ok && res.data) {
+          const parsed = extractSingleUserFromPayload(res.data);
+          if (parsed.user) {
+            accountBuffer.push({
+              ...parsed.user,
+              account_id: target.account_id,
+              screen_name: parsed.user.screen_name || target.screen_name,
+              followed_by: parsed.user.followed_by || target.followed_by,
+              following: parsed.user.following ?? target.following
+            });
+            enriched += 1;
+            const fc = parsed.user.followers_count ?? "—";
+            const sc = parsed.user.statuses_count ?? "—";
+            summaryText = `粉丝 ${fc} · 推文 ${sc}`;
+          } else if (parsed.unavailableStatus) {
+            unavailable += 1;
+            probeBuffer.push({
+              account_id: target.account_id,
+              data_status: parsed.unavailableStatus,
+              last_post_at: "",
+              inactive_days: null,
+              last_post_id: "",
+              last_post_url: "",
+              fetched_at: nowIso()
+            });
+            summaryText =
+              parsed.unavailableStatus === "suspended" ? "账号已冻结" : "账号不存在";
+          } else {
+            failed += 1;
+            summaryText = "未返回详情";
+          }
+        } else {
+          failed += 1;
+          summaryText = `HTTP ${res.status || 0}`;
+        }
+
+        batchDone += 1;
+        if (accountBuffer.length + probeBuffer.length >= 5) {
+          await flushBuffers();
+        }
+
+        onProgress?.({
+          phase: "progress",
+          message: `已补全 ${alreadyHaveMetrics + enriched + unavailable}/${overallTotal}（本批 ${batchDone}/${targets.length}）：@${target.screen_name} → ${summaryText}`,
+          current: alreadyHaveMetrics + enriched + unavailable,
+          total: overallTotal,
+          batch_current: batchDone,
+          batch_total: targets.length
+        });
+
+        if (!controller.stopRequested && !fatalError && nextIdx < targets.length) {
+          const jitter = Math.floor(Math.random() * 360);
+          await controller.waitInterruptible(intervalMs + jitter);
+        }
+      }
+    };
+
+    const workerCount = Math.min(concurrency, Math.max(1, targets.length));
+    if (targets.length > 0) {
+      await Promise.all(Array.from({ length: workerCount }, (_, i) => worker(i)));
+    }
+
+    await flushBuffers();
+
+    if (fatalError) {
+      await appendLog("warn", "MetricsEnrich", (fatalError as Error).message, sourceUserId);
+      throw fatalError;
+    }
+
+    const updatedDataset = await loadDataset(sourceUserId, scope);
+    const remainingMissing = updatedDataset.accounts.filter((acc) =>
+      needsMetricsEnrichment(acc)
+    ).length;
+
+    onProgress?.({
+      phase: remainingMissing === 0 && !controller.stopRequested ? "complete" : "stopped",
+      message: controller.stopRequested
+        ? `已暂停补全：本批成功 ${enriched} 人，已自动保存（剩余待补 ${remainingMissing} 人）`
+        : remainingMissing === 0
+          ? `✅ 全部补全完成！本批更新 ${enriched} 人（异常/冻结 ${unavailable} 人）`
+          : `✅ 本批补全完成：成功 ${enriched} 人${unavailable ? `，异常/冻结 ${unavailable} 人` : ""}，剩余待补 ${remainingMissing} 人，可继续点击下一批`,
+      current: overallTotal - remainingMissing,
+      total: overallTotal,
+      batch_current: batchDone,
+      batch_total: targets.length
+    });
+
+    await appendLog(
+      "info",
+      "MetricsEnrich",
+      `分批补全完成：成功 ${enriched} 人，冻结/注销 ${unavailable} 人，失败 ${failed} 人，剩余 ${remainingMissing} 人。`,
+      sourceUserId
+    );
+
+    return {
+      enriched,
+      unavailable,
+      failed,
+      remainingMissing,
+      dataset: updatedDataset
+    };
   } finally {
     await releaseTaskLease(lease);
   }

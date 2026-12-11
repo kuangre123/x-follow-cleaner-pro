@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "X Follow Cleaner Pro — Following & Follower Manager (中/EN)",
   "short_name": "X Cleaner Pro",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "Local-first Chrome/Edge extension (中文/English) to analyze & clean X/Twitter following and followers with 13 categories (incl. Adult/NSFW), mutual whitelist, bot detection & safe batch actions.",
   "permissions": [
     "storage",

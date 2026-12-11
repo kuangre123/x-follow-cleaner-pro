@@ -87,6 +87,7 @@ function createMainWorldRpc(): PageRpcBridge {
     domUnfollowUser: (args) => callMain("DOM_UNFOLLOW_USER", args, 35_000),
     removeFollower: (args) => callMain("REMOVE_FOLLOWER", args, 35_000),
     fetchFollowingPage: (args) => callMain("FETCH_FOLLOWING_PAGE", args),
+    fetchUserDetails: (args) => callMain("FETCH_USER_DETAILS", args, 25_000),
     destroyFriendship: (args) => callMain("DESTROY_FRIENDSHIP", args)
   };
 }
@@ -426,7 +427,11 @@ function FloatingPanelApp() {
     const timer = setInterval(() => void checkAutoAndRecovery(), 60_000);
     const onFocus = () => void checkAutoAndRecovery();
     window.addEventListener("focus", onFocus);
-    const onRuntimeMsg = (msg: any) => {
+    const onRuntimeMsg = (
+      msg: any,
+      _sender: chrome.runtime.MessageSender,
+      sendResponse: (response?: any) => void
+    ) => {
       if (msg?.type === "XFC_CHECK_AUTO_UNFOLLOW") void checkAutoAndRecovery();
       if (msg?.type === "XFC_AUTO_START_UNFOLLOW_NOW") {
         const targetScope: ListScope =
@@ -435,6 +440,26 @@ function FloatingPanelApp() {
           void launchUnfollowBatchNow(msg.sourceUserId, targetScope);
         });
       }
+      if (msg?.type === "XFC_RELAY_FETCH_USER_DETAILS") {
+        const screenName = String(msg.screenName || "").trim();
+        if (!rpc.fetchUserDetails) {
+          sendResponse({ ok: false, status: 0, errorText: "UNSUPPORTED" });
+          return false;
+        }
+        rpc
+          .fetchUserDetails({ screenName })
+          .then((res) => sendResponse(res))
+          .catch((err) =>
+            sendResponse({
+              ok: false,
+              status: 0,
+              data: null,
+              errorText: err?.message || String(err)
+            })
+          );
+        return true;
+      }
+      return false;
     };
     if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       chrome.runtime.onMessage.addListener(onRuntimeMsg);

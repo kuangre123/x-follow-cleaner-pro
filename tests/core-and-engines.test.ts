@@ -20,6 +20,7 @@ import {
 import { localizeCategory } from "../src/shared/i18n";
 import {
   extractBottomCursor,
+  extractSingleUserFromPayload,
   extractUsersFromFollowingPayload,
   parseFollowingTemplateFromCurl,
   parseFollowingTemplateFromRequest,
@@ -47,6 +48,7 @@ import {
 import { buildDemoFollowers } from "../src/shared/demo-data";
 import {
   runFollowingExport,
+  runMetricsEnrichment,
   runPassiveScrollExport,
   runProfileProbe,
   runUnfollowBatch,
@@ -1232,5 +1234,198 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
     expect(sentVars[0].cursor).toBeNull();
     expect(ds.accounts).toHaveLength(1);
     expect(ds.completed_following).toBe(true);
+  });
+
+  it("parses verification.is_blue_verified, core.created_at_ms, and batch-enriches missing Relay counts without clobbering them", async () => {
+    // 1. Real live Relay followersQuery user shape (omits relationship_counts & tweet_counts, nests is_blue_verified under verification)
+    const liveRelayListPayload = {
+      data: {
+        user_result_by_screen_name: {
+          result: {
+            __typename: "User",
+            followers_timeline: {
+              timeline: {
+                instructions: [
+                  {
+                    __typename: "TimelineAddEntries",
+                    entries: [
+                      {
+                        entry_id: "user-2116538239410659328",
+                        content: {
+                          content: {
+                            user_results: {
+                              result: {
+                                __typename: "User",
+                                rest_id: "2116538239410659328",
+                                avatar: { image_url: "https://pbs.twimg.com/a_normal.jpg" },
+                                core: { name: "why tree", screen_name: "whytree2" },
+                                is_followed_by: true,
+                                is_following: true,
+                                privacy: { protected: false },
+                                profile_bio: { description: "AI learner" },
+                                relationship_perspectives: { followed_by: true, following: true },
+                                verification: { is_blue_verified: true }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      {
+                        entry_id: "user-1879651867288018944",
+                        content: {
+                          content: {
+                            user_results: {
+                              result: {
+                                __typename: "User",
+                                rest_id: "1879651867288018944",
+                                core: { name: "First Lady Melania Trump", screen_name: "FLOTUS" },
+                                is_followed_by: false,
+                                is_following: true,
+                                profile_bio: { description: "First Lady of the United States" },
+                                relationship_perspectives: { followed_by: false, following: true },
+                                verification: { is_blue_verified: true }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      {
+                        entry_id: "cursor-bottom-999",
+                        content: { value: "NEXT_RELAY_CURSOR" }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    };
+
+    const listUsers = extractUsersFromFollowingPayload(liveRelayListPayload);
+    expect(listUsers).toHaveLength(2);
+    expect(listUsers[0]).toMatchObject({
+      account_id: "2116538239410659328",
+      screen_name: "whytree2",
+      is_blue_verified: true,
+      followed_by: true,
+      following: true,
+      followers_count: null,
+      statuses_count: null
+    });
+    expect(extractBottomCursor(liveRelayListPayload)).toBe("NEXT_RELAY_CURSOR");
+
+    // Seed dataset with a saved deep cursor that enrichment MUST preserve!
+    await upsertBaseAccounts("999001", listUsers, {
+      scope: "following",
+      following_cursor: "DEEP_CURSOR_77",
+      following_page: 5
+    });
+
+    // 2. Real Relay UserByScreenName (withIdentity: true) response for FLOTUS + suspended account
+    const ubsFlotus = {
+      data: {
+        user_result_by_screen_name: {
+          result: {
+            __typename: "User",
+            rest_id: "1879651867288018944",
+            core: {
+              created_at_ms: 1736978910932,
+              name: "First Lady Melania Trump",
+              screen_name: "FLOTUS"
+            },
+            profile_bio: { description: "First Lady of the United States" },
+            relationship_counts: { followers: 14867405, following: 45 },
+            relationship_perspectives: { followed_by: false, following: true },
+            tweet_counts: { media_tweets: 221, tweets: 807 },
+            verification: { is_blue_verified: true, verified_type: "Government" }
+          }
+        }
+      }
+    };
+
+    const singleParsed = extractSingleUserFromPayload(ubsFlotus);
+    expect(singleParsed.user).toMatchObject({
+      account_id: "1879651867288018944",
+      followers_count: 14867405,
+      following_count: 45,
+      statuses_count: 807,
+      is_blue_verified: true,
+      verified_type: "Government"
+    });
+    expect(singleParsed.user?.account_created_at).toContain("2025-01-15");
+
+    // Run metrics enrichment prioritizing FLOTUS first
+    const fetchedHandles: string[] = [];
+    const enrichCtrl = new TaskController();
+    enrichCtrl.waitInterruptible = async () => true;
+
+    const enrichRes = await runMetricsEnrichment({
+      sourceUserId: "999001",
+      scope: "following",
+      limit: 100,
+      priorityAccountIds: ["1879651867288018944"],
+      controller: enrichCtrl,
+      jitterVerifyLease: false,
+      fetcher: async (screenName) => {
+        fetchedHandles.push(screenName);
+        if (screenName === "FLOTUS") {
+          return { ok: true, status: 200, data: ubsFlotus };
+        }
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            data: {
+              user_result_by_screen_name: {
+                result: { __typename: "UserUnavailable", reason: "Suspended" }
+              }
+            }
+          }
+        };
+      }
+    });
+
+    expect(fetchedHandles[0]).toBe("FLOTUS");
+    expect(enrichRes.enriched).toBe(1);
+    expect(enrichRes.unavailable).toBe(1);
+    expect(enrichRes.remainingMissing).toBe(0);
+    // Deep cursor MUST stay untouched
+    expect(enrichRes.dataset.following_cursor).toBe("DEEP_CURSOR_77");
+
+    const flotusAfter = enrichRes.dataset.accounts.find((a) => a.screen_name === "FLOTUS")!;
+    expect(flotusAfter.followers_count).toBe(14867405);
+    expect(flotusAfter.statuses_count).toBe(807);
+    expect(flotusAfter.verified_type).toBe("Government");
+
+    const suspendedAfter = enrichRes.dataset.accounts.find((a) => a.screen_name === "whytree2")!;
+    expect(suspendedAfter.data_status).toBe("suspended");
+
+    // 3. Re-upserting lean Relay list item with null counts MUST NOT clobber enriched counts!
+    await upsertBaseAccounts("999001", listUsers, {
+      scope: "following",
+      preserveExistingCursor: true
+    });
+    const afterLeanRefresh = await loadDataset("999001", "following");
+    expect(afterLeanRefresh.accounts.find((a) => a.screen_name === "FLOTUS")?.followers_count).toBe(
+      14867405
+    );
+
+    // 4. Composite retention sort places known accounts ahead of un-enriched null-count accounts
+    const unknownNullAcc = {
+      ...flotusAfter,
+      account_id: "99999",
+      screen_name: "not_enriched_yet",
+      is_blue_verified: false,
+      followers_count: null,
+      following_count: null,
+      statuses_count: null,
+      inactive_days: null,
+      data_status: "" as const
+    };
+    expect(computeRetentionScore(flotusAfter)).toBeLessThan(
+      computeRetentionScore(unknownNullAcc)
+    );
   });
 });

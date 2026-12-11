@@ -199,6 +199,7 @@ export interface TaskLease {
     | "following"
     | "followers"
     | "profile-probe"
+    | "metrics-enrich"
     | "unfollow"
     | "remove-follower"
     | "ai-tag";
