@@ -4,18 +4,71 @@ import { requestAutoStartUnfollow } from "../shared/storage";
 import type { AiProviderSettings, ListScope, MergedAccount } from "../shared/types";
 
 const AUTO_ALARM_NAME = "xfc-pro-auto-unfollow-alarm";
+const DASHBOARD_TAB_KEY = "xfc:dashboard_tab_id";
+let cachedDashboardTabId: number | null = null;
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabId === cachedDashboardTabId) {
+    cachedDashboardTabId = null;
+    chrome.storage?.session?.remove(DASHBOARD_TAB_KEY).catch(() => {});
+  }
+});
 
 async function openOrFocusDashboard(): Promise<void> {
   const dashboardUrl = chrome.runtime.getURL("dashboard.html");
-  const tabs = await chrome.tabs.query({ url: `${dashboardUrl}*` });
-  if (tabs.length > 0 && tabs[0].id != null) {
-    await chrome.tabs.update(tabs[0].id, { active: true });
-    if (tabs[0].windowId != null) {
-      await chrome.windows.update(tabs[0].windowId, { focused: true });
+
+  // Tier 1: Chrome 116+ runtime.getContexts finds our own extension tab without requiring "tabs" permission
+  try {
+    const getContexts = (chrome.runtime as any).getContexts;
+    if (typeof getContexts === "function") {
+      const contexts = await getContexts({
+        contextTypes: ["TAB"],
+        documentUrls: [dashboardUrl]
+      });
+      const hit = Array.isArray(contexts)
+        ? contexts.find((c: any) => typeof c?.tabId === "number" && c.tabId >= 0)
+        : null;
+      if (hit) {
+        await chrome.tabs.update(hit.tabId, { active: true });
+        if (typeof hit.windowId === "number" && hit.windowId >= 0) {
+          await chrome.windows.update(hit.windowId, { focused: true });
+        }
+        cachedDashboardTabId = hit.tabId;
+        return;
+      }
     }
-    return;
+  } catch {
+    // Fall through to cached tab ID check
   }
-  await chrome.tabs.create({ url: dashboardUrl });
+
+  // Tier 2: Check cached dashboard tab ID
+  try {
+    let tabId = cachedDashboardTabId;
+    if (tabId == null && chrome.storage?.session) {
+      const stored = await chrome.storage.session.get(DASHBOARD_TAB_KEY);
+      if (typeof stored?.[DASHBOARD_TAB_KEY] === "number") {
+        tabId = stored[DASHBOARD_TAB_KEY];
+      }
+    }
+    if (tabId != null) {
+      const existingTab = await chrome.tabs.get(tabId);
+      if (existingTab?.id != null) {
+        await chrome.tabs.update(existingTab.id, { active: true });
+        if (existingTab.windowId != null) {
+          await chrome.windows.update(existingTab.windowId, { focused: true });
+        }
+        return;
+      }
+    }
+  } catch {
+    cachedDashboardTabId = null;
+  }
+
+  const created = await chrome.tabs.create({ url: dashboardUrl });
+  if (created?.id != null) {
+    cachedDashboardTabId = created.id;
+    chrome.storage?.session?.set({ [DASHBOARD_TAB_KEY]: created.id }).catch(() => {});
+  }
 }
 
 chrome.runtime.onInstalled.addListener(() => {

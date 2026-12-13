@@ -1,14 +1,14 @@
 {
   "manifest_version": 3,
-  "name": "X Follow Cleaner Pro — Following & Follower Manager (中/EN)",
-  "short_name": "X Cleaner Pro",
-  "version": "1.9.1",
-  "description": "Local-first Chrome/Edge extension (中文/English) to analyze & clean X/Twitter following and followers with 13 categories (incl. Adult/NSFW), mutual whitelist, bot detection & safe batch actions.",
+  "default_locale": "en",
+  "name": "__MSG_extName__",
+  "short_name": "__MSG_extShortName__",
+  "version": "1.9.2",
+  "description": "__MSG_extDesc__",
   "permissions": [
     "storage",
     "unlimitedStorage",
-    "alarms",
-    "tabs"
+    "alarms"
   ],
   "host_permissions": [
     "https://x.com/*",
@@ -16,10 +16,6 @@
     "https://twitter.com/*",
     "https://api.openai.com/*",
     "https://generativelanguage.googleapis.com/*"
-  ],
-  "optional_host_permissions": [
-    "https://*/*",
-    "http://localhost/*"
   ],
   "action": {
     "default_title": "X Follow Cleaner Pro",
