@@ -64,6 +64,12 @@ import {
   type PageRpcBridge
 } from "../src/shared/engines";
 import {
+  encodeTreeShareHash,
+  decodeTreeShareHash,
+  mergeFriendsForChristmasTree,
+  parseInteractionsFromXPayloads
+} from "../src/christmas/interaction-ranker";
+import {
   computeHumanizedDelayMs,
   computeRolling24hQuota,
   evaluateSafetyPosture
@@ -1481,5 +1487,61 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
     const finalLease = await acquireTaskLease(uid, "unfollow", 35_000, false);
     expect(finalLease.owner_id).toBeTruthy();
     await releaseTaskLease(finalLease);
+  });
+
+  it("ranks frequent X interactions for the Christmas Tree card and round-trips URL hash payloads", () => {
+    const mockNotifPayload = {
+      globalObjects: {
+        users: {
+          "100": { id_str: "100", screen_name: "CrazyAIAgent", name: "狂热AI", profile_image_url_https: "https://pbs.twimg.com/me_normal.jpg" },
+          "201": { id_str: "201", screen_name: "best_friend", name: "Best Friend", profile_image_url_https: "https://pbs.twimg.com/bf_normal.jpg" },
+          "202": { id_str: "202", screen_name: "casual_liker", name: "Liker", profile_image_url_https: "https://pbs.twimg.com/lk_normal.jpg" }
+        },
+        tweets: {
+          t1: { user_id_str: "201", in_reply_to_status_id_str: "999", in_reply_to_screen_name: "CrazyAIAgent" },
+          t2: { user_id_str: "100", in_reply_to_screen_name: "best_friend", entities: { user_mentions: [{ screen_name: "best_friend" }] } }
+        },
+        notifications: {
+          n1: {
+            message: { text: "Liker liked your post" },
+            template: { aggregateUserActionsV1: { fromUsers: [{ user: { id: "202" } }] } }
+          }
+        }
+      }
+    };
+
+    const ranked = parseInteractionsFromXPayloads([mockNotifPayload], "CrazyAIAgent", "100");
+    // Self excluded; frequent reply partner ranks above single liker
+    expect(ranked.map((r) => r.screen_name)).toEqual(["best_friend", "casual_liker"]);
+    expect(ranked[0].avatar_url).toContain("_400x400.jpg");
+
+    const merged = mergeFriendsForChristmasTree({
+      liveInteractions: ranked,
+      localAccounts: [
+        {
+          screen_name: "mutual_vip",
+          name: "Mutual VIP",
+          avatar_url: "https://pbs.twimg.com/vip_normal.jpg",
+          followed_by: true,
+          following: true,
+          whitelisted: true,
+          is_blue_verified: true,
+          followers_count: 5000,
+          inactive_days: 3
+        }
+      ],
+      selfScreenName: "CrazyAIAgent",
+      limit: 24
+    });
+    expect(merged.map((m) => m.screen_name)).toContain("mutual_vip");
+
+    const hash = encodeTreeShareHash({
+      self: { screen_name: "CrazyAIAgent", name: "狂热AI", avatar_url: "https://pbs.twimg.com/me_400x400.jpg" },
+      friends: merged
+    });
+    const decoded = decodeTreeShareHash(`#xmas=${hash}`);
+    expect(decoded).not.toBeNull();
+    expect(decoded?.self.name).toBe("狂热AI");
+    expect(decoded?.friends.length).toBe(3);
   });
 });

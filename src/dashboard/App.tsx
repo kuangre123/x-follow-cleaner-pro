@@ -26,6 +26,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Trees,
   Undo2,
   Upload,
   UserCheck,
@@ -94,6 +95,13 @@ import {
 import { buildDemoAccounts, buildDemoFollowers } from "../shared/demo-data";
 import { AccountCard } from "./components/AccountCard";
 import { AiSettingsModal } from "./components/AiSettingsModal";
+import { ChristmasTreeStudio } from "../christmas/ChristmasTreeStudio";
+import {
+  mergeFriendsForChristmasTree,
+  parseInteractionsFromXPayloads,
+  upgradeXAvatarUrl
+} from "../christmas/interaction-ranker";
+import type { ChristmasTreeDataPayload } from "../christmas/types";
 
 type WizardStep = 1 | 2 | 3;
 
@@ -144,6 +152,11 @@ export function DashboardApp() {
   const [enrichProgress, setEnrichProgress] = useState<ProgressUpdate | null>(null);
   const enrichCtrlRef = useRef<TaskController | null>(null);
 
+  const [showChristmasView, setShowChristmasView] = useState<boolean>(
+    () => typeof window !== "undefined" && window.location.hash === "#christmas"
+  );
+  const [allSyncedAccounts, setAllSyncedAccounts] = useState<DatasetSnapshot["accounts"]>([]);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const isFollowers = scope === "followers";
@@ -174,6 +187,7 @@ export function DashboardApp() {
 
     setFollowingCountBadge(dsFollowing.accounts.length);
     setFollowersCountBadge(dsFollowers.accounts.length);
+    setAllSyncedAccounts([...dsFollowing.accounts, ...dsFollowers.accounts]);
 
     const ds = activeScope === "followers" ? dsFollowers : dsFollowing;
     setDataset(ds);
@@ -210,12 +224,19 @@ export function DashboardApp() {
     const onUnload = () => {
       void releaseAllLocalLeases();
     };
+    const onHash = () => {
+      if (window.location.hash === "#christmas") {
+        setShowChristmasView(true);
+      }
+    };
     window.addEventListener("pagehide", onUnload);
     window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("hashchange", onHash);
     return () => {
       unsub();
       window.removeEventListener("pagehide", onUnload);
       window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("hashchange", onHash);
     };
   }, [reload]);
 
@@ -750,6 +771,95 @@ export function DashboardApp() {
     }
   };
 
+  const christmasInitialData = useMemo<ChristmasTreeDataPayload | null>(() => {
+    if (allSyncedAccounts.length === 0) return null;
+    const selfHandle = dataset.source_screen_name || "CrazyAIAgent";
+    const ranked = mergeFriendsForChristmasTree({
+      localAccounts: allSyncedAccounts,
+      selfScreenName: selfHandle,
+      limit: 24
+    });
+    if (ranked.length === 0) return null;
+    return {
+      self: {
+        screen_name: selfHandle,
+        name: selfHandle,
+        avatar_url: upgradeXAvatarUrl("", selfHandle)
+      },
+      friends: ranked,
+      source: "extension_mutuals"
+    };
+  }, [allSyncedAccounts, dataset.source_screen_name]);
+
+  const handleScanLiveXForChristmas = useCallback(async (): Promise<ChristmasTreeDataPayload> => {
+    const hasChromeRuntime =
+      typeof chrome !== "undefined" && Boolean(chrome?.runtime?.sendMessage);
+    if (!hasChromeRuntime) {
+      throw new Error(
+        t(
+          locale,
+          "请在已安装的 Chrome/Edge 扩展工作台中使用一键读取功能。",
+          "Live X scan requires the installed Chrome/Edge extension."
+        )
+      );
+    }
+
+    const res: any = await chrome.runtime.sendMessage({
+      type: "XFC_SCAN_X_INTERACTIONS"
+    });
+    if (!res?.ok) {
+      if (res?.errorText === "NO_X_TAB") {
+        throw new Error(
+          t(
+            locale,
+            "请先在浏览器打开任意一个已登录的 x.com 页面，再点「一键获取」。",
+            "Please keep any logged-in x.com tab open, then click Scan again."
+          )
+        );
+      }
+      if (res?.errorText === "X_TAB_NEEDS_REFRESH") {
+        throw new Error(
+          t(
+            locale,
+            "请先刷新一下已打开的 x.com 页面（让最新版扩展生效），再点「一键获取」。",
+            "Please refresh your open x.com tab so the updated extension loads, then try again."
+          )
+        );
+      }
+      if (res?.status === 401 || res?.errorText === "NO_AUTH") {
+        throw new Error(
+          t(locale, "未检测到 X 登录态，请先登录 x.com。", "Please log into x.com first.")
+        );
+      }
+      throw new Error(res?.errorText || "扫描 X 互动失败，请刷新 x.com 后重试。");
+    }
+
+    const selfHandle = res.self?.screen_name || dataset.source_screen_name || "me";
+    const selfUid = String(res.self?.user_id || dataset.source_user_id || "");
+    const liveInteractions = parseInteractionsFromXPayloads(
+      Array.isArray(res.payloads) ? res.payloads : [],
+      selfHandle,
+      selfUid
+    );
+    const merged = mergeFriendsForChristmasTree({
+      liveInteractions,
+      localAccounts: allSyncedAccounts,
+      selfScreenName: selfHandle,
+      limit: 24
+    });
+
+    return {
+      self: {
+        screen_name: selfHandle,
+        name: res.self?.name || selfHandle,
+        avatar_url: upgradeXAvatarUrl(res.self?.avatar_url || "", selfHandle)
+      },
+      friends: merged,
+      source: liveInteractions.length > 0 ? "live_x" : "extension_mutuals",
+      scannedAt: nowIso()
+    };
+  }, [allSyncedAccounts, dataset.source_screen_name, dataset.source_user_id, locale]);
+
   const protectRule = activeRules.find((r) => r.actionType === "add_whitelist")!;
   const removeRules = activeRules.filter((r) => r.actionType === "mark_remove");
   const zombieFollowerRule = activeRules.find((r) => r.id === "zombie_bot_followers");
@@ -910,6 +1020,20 @@ export function DashboardApp() {
             ) : null}
             <button
               type="button"
+              onClick={() => {
+                setShowChristmasView((prev) => !prev);
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-bold cursor-pointer transition ${
+                showChristmasView
+                  ? "bg-emerald-700 text-amber-200 border-emerald-600 shadow-xs"
+                  : "bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200"
+              }`}
+            >
+              <Trees className="w-3.5 h-3.5" />
+              <span>{t(locale, "🎄 圣诞树贺卡", "🎄 Xmas Tree")}</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setAiModalOpen(true)}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200 text-xs font-semibold cursor-pointer"
             >
@@ -930,6 +1054,23 @@ export function DashboardApp() {
       </header>
 
       <main className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6 flex-1">
+        {showChristmasView ? (
+          <ChristmasTreeStudio
+            locale={locale}
+            mode="extension"
+            initialData={christmasInitialData}
+            onScanLiveX={handleScanLiveXForChristmas}
+            onClose={() => {
+              setShowChristmasView(false);
+              if (window.location.hash === "#christmas") {
+                window.history.replaceState(null, "", window.location.pathname);
+              }
+            }}
+          />
+        ) : null}
+
+        {!showChristmasView ? (
+        <>
         {/* Horizontal 3-Step Stepper */}
         <nav aria-label="Wizard steps" className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           {stepsMeta.map((item) => {
@@ -2181,6 +2322,8 @@ export function DashboardApp() {
               </div>
             </div>
           </section>
+        ) : null}
+        </>
         ) : null}
       </main>
 

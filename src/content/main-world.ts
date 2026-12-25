@@ -1039,6 +1039,103 @@ window.addEventListener("message", async (event: MessageEvent) => {
       return;
     }
 
+    if (action === "SCAN_X_INTERACTIONS") {
+      const ct0 = readCookie("ct0");
+      const loggedUserId = getLoggedTwid();
+      if (!ct0 || !loggedUserId) {
+        reply({ ok: false, status: 401, errorText: "NO_AUTH" });
+        return;
+      }
+
+      let screenName = resolveLoggedScreenName();
+      let selfName = screenName;
+      let selfAvatar =
+        document
+          .querySelector<HTMLImageElement>('header button img[src*="profile_images"]')
+          ?.getAttribute("src") || "";
+
+      const commonHeaders: Record<string, string> = {
+        accept: "*/*",
+        authorization: `Bearer ${PUBLIC_BEARER}`,
+        "x-csrf-token": ct0,
+        "x-twitter-active-user": "yes",
+        "x-twitter-auth-type": "OAuth2Session",
+        "x-twitter-client-language": document.documentElement.lang || "zh-cn"
+      };
+
+      // 1. Fetch own HD profile via Relay UserByScreenName
+      if (screenName) {
+        try {
+          const tpl = resolveUserByScreenNameTemplate();
+          const u = new URL(tpl.endpoint, window.location.origin);
+          u.searchParams.set(
+            "variables",
+            JSON.stringify({
+              ...tpl.baseVariables,
+              screenName,
+              withIdentity: true
+            })
+          );
+          const r = await nativeFetch(u.toString(), {
+            method: "GET",
+            credentials: "include",
+            headers: commonHeaders
+          });
+          if (r.ok) {
+            const j = await r.json();
+            const res = j?.data?.user_result_by_screen_name?.result;
+            if (res?.core?.name) selfName = String(res.core.name);
+            if (res?.core?.screen_name) screenName = String(res.core.screen_name);
+            if (res?.avatar?.image_url) selfAvatar = String(res.avatar.image_url);
+          }
+        } catch {
+          // Keep DOM fallback
+        }
+      }
+
+      // 2. Fetch recent notifications + mentions (replies, quotes, reposts, likes)
+      const payloads: unknown[] = [];
+      const endpoints = [
+        `${window.location.origin}/i/api/2/notifications/all.json?count=100&include_entities=1&ext=mediaStats`,
+        `${window.location.origin}/i/api/2/notifications/mentions.json?count=80&include_entities=1`
+      ];
+      await Promise.all(
+        endpoints.map(async (ep) => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 14_000);
+          try {
+            const r = await nativeFetch(ep, {
+              method: "GET",
+              credentials: "include",
+              headers: commonHeaders,
+              signal: controller.signal
+            });
+            if (r.ok) {
+              const j = await r.json();
+              payloads.push(j);
+            }
+          } catch {
+            // Non-fatal fallback
+          } finally {
+            clearTimeout(timer);
+          }
+        })
+      );
+
+      reply({
+        ok: true,
+        status: 200,
+        self: {
+          user_id: loggedUserId,
+          screen_name: screenName,
+          name: selfName || screenName,
+          avatar_url: selfAvatar
+        },
+        payloads
+      });
+      return;
+    }
+
     if (action === "FETCH_USER_DETAILS") {
       const ct0 = readCookie("ct0");
       if (!ct0) {

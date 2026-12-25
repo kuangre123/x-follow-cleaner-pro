@@ -14,8 +14,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
 });
 
-async function openOrFocusDashboard(): Promise<void> {
-  const dashboardUrl = chrome.runtime.getURL("dashboard.html");
+async function openOrFocusDashboard(hash = ""): Promise<void> {
+  const baseUrl = chrome.runtime.getURL("dashboard.html");
+  const cleanHash = hash ? (hash.startsWith("#") ? hash : `#${hash}`) : "";
+  const targetUrl = `${baseUrl}${cleanHash}`;
 
   // Tier 1: Chrome 116+ runtime.getContexts finds our own extension tab without requiring "tabs" permission
   try {
@@ -23,13 +25,16 @@ async function openOrFocusDashboard(): Promise<void> {
     if (typeof getContexts === "function") {
       const contexts = await getContexts({
         contextTypes: ["TAB"],
-        documentUrls: [dashboardUrl]
+        documentUrls: [baseUrl, `${baseUrl}#christmas`]
       });
       const hit = Array.isArray(contexts)
         ? contexts.find((c: any) => typeof c?.tabId === "number" && c.tabId >= 0)
         : null;
       if (hit) {
-        await chrome.tabs.update(hit.tabId, { active: true });
+        await chrome.tabs.update(
+          hit.tabId,
+          cleanHash ? { active: true, url: targetUrl } : { active: true }
+        );
         if (typeof hit.windowId === "number" && hit.windowId >= 0) {
           await chrome.windows.update(hit.windowId, { focused: true });
         }
@@ -53,7 +58,10 @@ async function openOrFocusDashboard(): Promise<void> {
     if (tabId != null) {
       const existingTab = await chrome.tabs.get(tabId);
       if (existingTab?.id != null) {
-        await chrome.tabs.update(existingTab.id, { active: true });
+        await chrome.tabs.update(
+          existingTab.id,
+          cleanHash ? { active: true, url: targetUrl } : { active: true }
+        );
         if (existingTab.windowId != null) {
           await chrome.windows.update(existingTab.windowId, { focused: true });
         }
@@ -64,7 +72,7 @@ async function openOrFocusDashboard(): Promise<void> {
     cachedDashboardTabId = null;
   }
 
-  const created = await chrome.tabs.create({ url: dashboardUrl });
+  const created = await chrome.tabs.create({ url: targetUrl });
   if (created?.id != null) {
     cachedDashboardTabId = created.id;
     chrome.storage?.session?.set({ [DASHBOARD_TAB_KEY]: created.id }).catch(() => {});
@@ -98,7 +106,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || typeof message.type !== "string") return false;
 
   if (message.type === "XFC_OPEN_DASHBOARD") {
-    openOrFocusDashboard()
+    openOrFocusDashboard(String(message.hash || ""))
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
@@ -171,6 +179,39 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const results = await Promise.all(checks);
       sendResponse({ alive: results.some(Boolean) });
     })().catch(() => sendResponse({ alive: false }));
+    return true;
+  }
+
+  if (message.type === "XFC_SCAN_X_INTERACTIONS") {
+    (async () => {
+      const xTabs = await chrome.tabs.query({
+        url: ["https://x.com/*", "https://twitter.com/*"]
+      });
+      if (xTabs.length === 0) {
+        sendResponse({ ok: false, status: 0, errorText: "NO_X_TAB" });
+        return;
+      }
+      const sortedTabs = [...xTabs].sort(
+        (a, b) => Number(Boolean(b.active)) - Number(Boolean(a.active))
+      );
+      for (const tab of sortedTabs) {
+        if (tab.id == null) continue;
+        try {
+          const resp = await chrome.tabs.sendMessage(tab.id, {
+            type: "XFC_RELAY_SCAN_X_INTERACTIONS"
+          });
+          if (resp && typeof resp === "object") {
+            sendResponse(resp);
+            return;
+          }
+        } catch {
+          // Tab might predate extension reload; try next X tab
+        }
+      }
+      sendResponse({ ok: false, status: 0, errorText: "X_TAB_NEEDS_REFRESH" });
+    })().catch((err) =>
+      sendResponse({ ok: false, status: 0, errorText: err?.message || String(err) })
+    );
     return true;
   }
 

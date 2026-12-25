@@ -92,6 +92,7 @@ function createMainWorldRpc(): PageRpcBridge {
     removeFollower: (args) => callMain("REMOVE_FOLLOWER", args, 35_000),
     fetchFollowingPage: (args) => callMain("FETCH_FOLLOWING_PAGE", args),
     fetchUserDetails: (args) => callMain("FETCH_USER_DETAILS", args, 25_000),
+    scanXInteractions: () => callMain("SCAN_X_INTERACTIONS", {}, 25_000),
     destroyFriendship: (args) => callMain("DESTROY_FRIENDSHIP", args)
   };
 }
@@ -506,6 +507,23 @@ function FloatingPanelApp() {
           }
         });
       }
+      if (msg?.type === "XFC_RELAY_SCAN_X_INTERACTIONS") {
+        if (!rpc.scanXInteractions) {
+          sendResponse({ ok: false, status: 0, errorText: "UNSUPPORTED" });
+          return false;
+        }
+        rpc
+          .scanXInteractions()
+          .then((res) => sendResponse(res))
+          .catch((err) =>
+            sendResponse({
+              ok: false,
+              status: 0,
+              errorText: err?.message || String(err)
+            })
+          );
+        return true;
+      }
       if (msg?.type === "XFC_RELAY_FETCH_USER_DETAILS") {
         const screenName = String(msg.screenName || "").trim();
         if (!rpc.fetchUserDetails) {
@@ -668,10 +686,11 @@ function FloatingPanelApp() {
     }
   };
 
-  const openDashboard = () => {
+  const openDashboard = (hash?: unknown) => {
+    const hashStr = typeof hash === "string" ? hash : "";
     void setActiveScope(scopeRef.current);
     if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
-      void chrome.runtime.sendMessage({ type: "XFC_OPEN_DASHBOARD" });
+      void chrome.runtime.sendMessage({ type: "XFC_OPEN_DASHBOARD", hash: hashStr });
     }
   };
 
@@ -759,6 +778,14 @@ function FloatingPanelApp() {
               </span>
             </div>
             <div className="xfc-header-actions">
+              <button
+                type="button"
+                className="xfc-icon-btn"
+                title={t(locale, "生成 X 好友圣诞树贺卡", "Generate X Friends Christmas Tree Card")}
+                onClick={() => openDashboard("#christmas")}
+              >
+                🎄
+              </button>
               <button
                 type="button"
                 className="xfc-icon-btn"

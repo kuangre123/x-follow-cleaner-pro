@@ -103,6 +103,18 @@ export interface PageRpcBridge {
     data: unknown;
     errorText: string;
   }>;
+  scanXInteractions?(): Promise<{
+    ok: boolean;
+    status: number;
+    self?: {
+      user_id: string;
+      screen_name: string;
+      name: string;
+      avatar_url: string;
+    };
+    payloads?: unknown[];
+    errorText?: string;
+  }>;
   destroyFriendship(args: {
     targetUserId: string;
     expectedSourceUserId: string;
