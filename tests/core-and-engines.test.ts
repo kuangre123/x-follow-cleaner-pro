@@ -1,19 +1,27 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  acquireTaskLease,
   consumeAutoStartUnfollow,
   createMemoryAdapter,
   DEFAULT_AI_CATEGORIES,
+  forceReleaseTaskLease,
+  getActiveLocalLeaseOwners,
   getLocale,
+  getStorageAdapter,
   loadDataset,
   loadSchedulerSettings,
   loadUnfollowQueue,
   rebuildUnfollowQueue,
+  releaseAllLocalLeases,
+  releaseTaskLease,
   requestAutoStartUnfollow,
   restoreFullDatasetFromAccounts,
   saveReviewChanges,
   saveSchedulerSettings,
+  setLeaseLivenessChecker,
   setLocale,
   setStorageAdapter,
+  STORAGE_KEYS,
   updateWhitelist,
   upsertBaseAccounts
 } from "../src/shared/storage";
@@ -64,6 +72,7 @@ import {
 describe("X Follow Cleaner Pro — Core & Engines", () => {
   beforeEach(() => {
     setStorageAdapter(createMemoryAdapter());
+    setLeaseLivenessChecker(null);
   });
 
   it("decodes Snowflake IDs and strips secrets when capturing Following templates", () => {
@@ -1427,5 +1436,50 @@ describe("X Follow Cleaner Pro — Core & Engines", () => {
     expect(computeRetentionScore(flotusAfter)).toBeLessThan(
       computeRetentionScore(unknownNullAcc)
     );
+  });
+
+  it("automatically reclaims stale ghost task leases from closed tabs while still blocking genuinely live tabs", async () => {
+    const uid = "777888";
+    const key = STORAGE_KEYS.taskLease(uid, "unfollow");
+
+    // Simulate a stale lease left behind by a refreshed/closed tab (expires 60s in the future)
+    await getStorageAdapter().set(key, {
+      key,
+      owner_id: "dead-tab-owner-123",
+      task_type: "unfollow",
+      source_user_id: uid,
+      started_at: new Date().toISOString(),
+      heartbeat_at: new Date().toISOString(),
+      expires_at: Date.now() + 60_000,
+      ttl_ms: 60_000,
+      last_heartbeat: Date.now()
+    });
+
+    // 1. When liveness checker confirms the old owner tab is genuinely alive -> must block!
+    setLeaseLivenessChecker(async (ownerId) => ownerId === "dead-tab-owner-123");
+    await expect(acquireTaskLease(uid, "unfollow", 35_000, false)).rejects.toThrow(
+      /另一个标签页正在运行/
+    );
+
+    // 2. When liveness checker confirms NO open tab holds that owner_id -> automatically reclaim!
+    setLeaseLivenessChecker(async () => false);
+    const reclaimed = await acquireTaskLease(uid, "unfollow", 35_000, false);
+    expect(reclaimed.owner_id).not.toBe("dead-tab-owner-123");
+    expect(getActiveLocalLeaseOwners()).toContain(reclaimed.owner_id);
+
+    // 3. Same-tab duplicate attempt must be blocked with a clear same-page error
+    await expect(acquireTaskLease(uid, "unfollow", 35_000, false)).rejects.toThrow(
+      /当前页面正在运行/
+    );
+
+    // 4. forceSteal=true or releaseAllLocalLeases cleanly unlocks
+    await releaseAllLocalLeases();
+    expect(getActiveLocalLeaseOwners()).not.toContain(reclaimed.owner_id);
+    const afterRelease = await acquireTaskLease(uid, "unfollow", 35_000, false);
+    await forceReleaseTaskLease(uid, "unfollow");
+    await releaseTaskLease(afterRelease);
+    const finalLease = await acquireTaskLease(uid, "unfollow", 35_000, false);
+    expect(finalLease.owner_id).toBeTruthy();
+    await releaseTaskLease(finalLease);
   });
 });

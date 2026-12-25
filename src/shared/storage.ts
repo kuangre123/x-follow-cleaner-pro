@@ -1130,17 +1130,61 @@ export async function loadLogs(sourceUserId = ""): Promise<LogEntry[]> {
   return Array.isArray(logs) ? logs.slice(-80) : [];
 }
 
+const activeLocalLeases = new Map<string, TaskLease>();
+let leaseLivenessChecker: ((ownerId: string) => Promise<boolean>) | null = null;
+
+export function setLeaseLivenessChecker(
+  checker: ((ownerId: string) => Promise<boolean>) | null
+): void {
+  leaseLivenessChecker = checker;
+}
+
+export function getActiveLocalLeaseOwners(): string[] {
+  return Array.from(activeLocalLeases.keys());
+}
+
+export async function releaseAllLocalLeases(): Promise<void> {
+  const leases = Array.from(activeLocalLeases.values());
+  activeLocalLeases.clear();
+  await Promise.all(
+    leases.map(async (lease) => {
+      try {
+        const current = await activeAdapter.get<TaskLease | null>(lease.key, null);
+        if (current?.owner_id === lease.owner_id) {
+          await activeAdapter.remove(lease.key);
+        }
+      } catch {
+        // Ignore teardown storage errors
+      }
+    })
+  );
+}
+
+export async function forceReleaseTaskLease(
+  sourceUserId: string,
+  taskType: TaskLease["task_type"]
+): Promise<void> {
+  if (!isNumericId(sourceUserId)) return;
+  const key = STORAGE_KEYS.taskLease(sourceUserId, taskType);
+  const current = await activeAdapter.get<TaskLease | null>(key, null);
+  if (current?.owner_id) {
+    activeLocalLeases.delete(current.owner_id);
+  }
+  await activeAdapter.remove(key);
+}
+
 export async function acquireTaskLease(
   sourceUserId: string,
   taskType: TaskLease["task_type"],
-  ttlMs = 60_000,
-  jitterVerify = true
+  ttlMs = 30_000,
+  jitterVerify = true,
+  forceSteal = false
 ): Promise<TaskLease> {
   if (!isNumericId(sourceUserId)) throw new Error("缺少活动账号，无法启动任务。");
   const key = STORAGE_KEYS.taskLease(sourceUserId, taskType);
   const now = Date.now();
   const existing = await activeAdapter.get<TaskLease | null>(key, null);
-  if (existing?.owner_id && Number(existing.expires_at || 0) > now) {
+  if (!forceSteal && existing?.owner_id && Number(existing.expires_at || 0) > now) {
     const names: Record<TaskLease["task_type"], string> = {
       following: "关注列表导出",
       followers: "粉丝列表导出",
@@ -1150,7 +1194,25 @@ export async function acquireTaskLease(
       "remove-follower": "批量移除粉丝",
       "ai-tag": "AI 智能分类"
     };
-    throw new Error(`另一个标签页正在运行「${names[taskType]}」任务，请勿重复启动。`);
+
+    if (activeLocalLeases.has(existing.owner_id)) {
+      throw new Error(`当前页面正在运行「${names[taskType]}」任务，请勿重复启动。`);
+    }
+
+    // Verify whether the tab holding this lease is actually still alive!
+    // If the old tab was refreshed, closed, or crashed, automatically reclaim the stale ghost lease.
+    let ownerStillAlive = true;
+    if (leaseLivenessChecker) {
+      try {
+        ownerStillAlive = await leaseLivenessChecker(existing.owner_id);
+      } catch {
+        ownerStillAlive = true;
+      }
+    }
+
+    if (ownerStillAlive) {
+      throw new Error(`另一个标签页正在运行「${names[taskType]}」任务，请勿重复启动。`);
+    }
   }
 
   const ownerId = `${now}-${Math.random().toString(36).slice(2, 10)}`;
@@ -1173,15 +1235,19 @@ export async function acquireTaskLease(
       throw new Error("多标签页任务锁抢占冲突，请稍后重试。");
     }
   }
+  activeLocalLeases.set(ownerId, lease);
   return lease;
 }
 
 export async function heartbeatTaskLease(lease: TaskLease | null): Promise<boolean> {
   if (!lease) return false;
   const current = await activeAdapter.get<TaskLease | null>(lease.key, null);
-  if (!current || current.owner_id !== lease.owner_id) return false;
+  if (!current || current.owner_id !== lease.owner_id) {
+    activeLocalLeases.delete(lease.owner_id);
+    return false;
+  }
   const now = Date.now();
-  if (now - lease.last_heartbeat < Math.min(15_000, lease.ttl_ms / 3)) return true;
+  if (now - lease.last_heartbeat < Math.min(8_000, lease.ttl_ms / 3)) return true;
   const updated: TaskLease = {
     ...current,
     heartbeat_at: nowIso(),
@@ -1195,6 +1261,7 @@ export async function heartbeatTaskLease(lease: TaskLease | null): Promise<boole
 
 export async function releaseTaskLease(lease: TaskLease | null): Promise<void> {
   if (!lease) return;
+  activeLocalLeases.delete(lease.owner_id);
   const current = await activeAdapter.get<TaskLease | null>(lease.key, null);
   if (current?.owner_id === lease.owner_id) {
     await activeAdapter.remove(lease.key);
@@ -1245,6 +1312,7 @@ export async function clearActiveAccountData(
     activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "following")),
     activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "followers")),
     activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "profile-probe")),
+    activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "metrics-enrich")),
     activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "unfollow")),
     activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "remove-follower")),
     activeAdapter.remove(STORAGE_KEYS.taskLease(uid, "ai-tag"))

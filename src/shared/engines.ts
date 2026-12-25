@@ -291,9 +291,12 @@ export async function runFollowingExport(options: {
   const lease = await acquireTaskLease(
     sourceUserId,
     scope === "followers" ? "followers" : "following",
-    90_000,
+    35_000,
     options.jitterVerifyLease ?? true
   );
+  const leaseKeepalive = setInterval(() => {
+    void heartbeatTaskLease(lease).catch(() => {});
+  }, 8_000);
 
   try {
     let dataset = await loadDataset(sourceUserId, scope);
@@ -455,6 +458,7 @@ export async function runFollowingExport(options: {
 
     return dataset;
   } finally {
+    clearInterval(leaseKeepalive);
     await releaseTaskLease(lease);
   }
 }
@@ -482,9 +486,12 @@ export async function runProfileProbe(options: {
   const lease = await acquireTaskLease(
     sourceUserId,
     "profile-probe",
-    90_000,
+    35_000,
     options.jitterVerifyLease ?? true
   );
+  const leaseKeepalive = setInterval(() => {
+    void heartbeatTaskLease(lease).catch(() => {});
+  }, 8_000);
 
   const intervalMs = Math.max(500, Number(options.intervalMs || 1000));
   const concurrency = Math.min(8, Math.max(1, Number(options.concurrency || 5)));
@@ -649,6 +656,7 @@ export async function runProfileProbe(options: {
 
     return loadDataset(sourceUserId, scope);
   } finally {
+    clearInterval(leaseKeepalive);
     await releaseTaskLease(lease);
   }
 }
@@ -669,6 +677,7 @@ export async function runMetricsEnrichment(options: {
   controller: TaskController;
   onProgress?: (u: ProgressUpdate) => void;
   jitterVerifyLease?: boolean;
+  forceStealLease?: boolean;
 }): Promise<{
   enriched: number;
   unavailable: number;
@@ -687,9 +696,12 @@ export async function runMetricsEnrichment(options: {
   const lease = await acquireTaskLease(
     sourceUserId,
     "metrics-enrich",
-    90_000,
+    35_000,
     options.jitterVerifyLease ?? true
   );
+  const leaseKeepalive = setInterval(() => {
+    void heartbeatTaskLease(lease).catch(() => {});
+  }, 8_000);
 
   const requestedLimit = Number(options.limit || MAX_METRICS_ENRICH_BATCH_SIZE);
   const limit =
@@ -897,6 +909,7 @@ export async function runMetricsEnrichment(options: {
       dataset: updatedDataset
     };
   } finally {
+    clearInterval(leaseKeepalive);
     await releaseTaskLease(lease);
   }
 }
@@ -917,6 +930,7 @@ export async function runUnfollowBatch(options: {
   controller: TaskController;
   onProgress?: (u: ProgressUpdate) => void;
   jitterVerifyLease?: boolean;
+  forceStealLease?: boolean;
 }): Promise<{
   succeeded: number;
   failed: number;
@@ -988,9 +1002,14 @@ export async function runUnfollowBatch(options: {
   const lease = await acquireTaskLease(
     sourceUserId,
     isFollowers ? "remove-follower" : "unfollow",
-    120_000,
-    options.jitterVerifyLease ?? true
+    35_000,
+    options.jitterVerifyLease ?? true,
+    Boolean(options.forceStealLease)
   );
+  // Keep lease alive smoothly even during 12-26s anti-bot coffee breaks, while ensuring crashed tabs expire quickly!
+  const leaseKeepalive = setInterval(() => {
+    void heartbeatTaskLease(lease).catch(() => {});
+  }, 8_000);
 
   const maxAttempts = 3;
   let checkpoint: UnfollowBatchCheckpoint | null = null;
@@ -1441,6 +1460,7 @@ export async function runUnfollowBatch(options: {
 
     return { succeeded, failed, skipped, total: targets.length };
   } finally {
+    clearInterval(leaseKeepalive);
     await releaseTaskLease(lease);
   }
 }

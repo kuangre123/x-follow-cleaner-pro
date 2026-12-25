@@ -139,6 +139,41 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "XFC_CHECK_LEASE_ALIVE") {
+    const ownerId = String(message.ownerId || "").trim();
+    if (!ownerId) {
+      sendResponse({ alive: false });
+      return false;
+    }
+    (async () => {
+      const xTabs = await chrome.tabs.query({
+        url: ["https://x.com/*", "https://twitter.com/*"]
+      });
+      if (xTabs.length === 0) {
+        sendResponse({ alive: false });
+        return;
+      }
+      const checks = xTabs.map(async (tab) => {
+        if (tab.id == null) return false;
+        try {
+          const resp: any = await Promise.race([
+            chrome.tabs.sendMessage(tab.id, {
+              type: "XFC_PING_LEASE_OWNER",
+              ownerId
+            }),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 600))
+          ]);
+          return Boolean(resp?.alive);
+        } catch {
+          return false;
+        }
+      });
+      const results = await Promise.all(checks);
+      sendResponse({ alive: results.some(Boolean) });
+    })().catch(() => sendResponse({ alive: false }));
+    return true;
+  }
+
   if (message.type === "XFC_FETCH_USER_DETAILS") {
     const screenName = String(message.screenName || "").trim();
     (async () => {

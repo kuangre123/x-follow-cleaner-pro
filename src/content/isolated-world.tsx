@@ -14,6 +14,8 @@ import {
   consumeAutoStartUnfollow,
   createEmptyDataset,
   DEFAULT_SCHEDULER_SETTINGS,
+  forceReleaseTaskLease,
+  getActiveLocalLeaseOwners,
   getActiveScope,
   getLocale,
   getStorageAdapter,
@@ -21,10 +23,12 @@ import {
   loadDataset,
   loadSchedulerSettings,
   loadUnfollowQueue,
+  releaseAllLocalLeases,
   resetFollowingProgress,
   saveCapturedFollowingTemplate,
   saveSchedulerSettings,
   setActiveScope,
+  setLeaseLivenessChecker,
   setLocale as persistLocale,
   STORAGE_KEYS,
   upsertBaseAccounts
@@ -131,6 +135,7 @@ function FloatingPanelApp() {
 
   const exportCtrlRef = useRef<TaskController | null>(null);
   const unfollowCtrlRef = useRef<TaskController | null>(null);
+  const autoStartTimerRef = useRef<number | null>(null);
   const checkingAutoRef = useRef(false);
   const apiRejectedScopesRef = useRef<Set<ListScope>>(new Set());
 
@@ -221,26 +226,44 @@ function FloatingPanelApp() {
   };
 
   const launchUnfollowBatchNow = useCallback(
-    async (explicitSourceId?: string, explicitScope?: ListScope) => {
+    async (
+      explicitSourceId?: string,
+      explicitScope?: ListScope,
+      forceStealLease = false
+    ) => {
+      // CRITICAL: Claim synchronous in-tab lock BEFORE any await to prevent
+      // double-trigger self-collision (storage event + runtime message + focus)!
       if (unfollowCtrlRef.current) return;
-      const runScope: ListScope = explicitScope || scopeRef.current || "following";
-      await setActiveScope(runScope);
-      scopeRef.current = runScope;
-      setScopeState(runScope);
-
-      const ds = await loadDataset(explicitSourceId, runScope);
-      if (!ds.source_user_id) return;
-      const sched = await loadSchedulerSettings(ds.source_user_id);
-
-      setRetracted(false);
-      setOpen(true);
-      setStep(3);
+      if (autoStartTimerRef.current != null) {
+        window.clearTimeout(autoStartTimerRef.current);
+        autoStartTimerRef.current = null;
+      }
 
       const ctrl = new TaskController();
       unfollowCtrlRef.current = ctrl;
       setUnfollowRunning(true);
 
+      const runScope: ListScope = explicitScope || scopeRef.current || "following";
       try {
+        await setActiveScope(runScope);
+        scopeRef.current = runScope;
+        setScopeState(runScope);
+
+        const ds = await loadDataset(explicitSourceId, runScope);
+        if (!ds.source_user_id) return;
+        const sched = await loadSchedulerSettings(ds.source_user_id);
+
+        setRetracted(false);
+        setOpen(true);
+        setStep(3);
+
+        if (forceStealLease) {
+          await forceReleaseTaskLease(
+            ds.source_user_id,
+            runScope === "followers" ? "remove-follower" : "unfollow"
+          );
+        }
+
         if (sched.mode === "auto") {
           await saveSchedulerSettings(
             {
@@ -265,7 +288,8 @@ function FloatingPanelApp() {
           coffeeBreak: sched.coffee_break,
           rpc,
           controller: ctrl,
-          onProgress: setUnfollowProgress
+          onProgress: setUnfollowProgress,
+          forceStealLease
         });
       } catch (err: any) {
         setUnfollowProgress({ phase: "error", message: err?.message || String(err) });
@@ -279,14 +303,17 @@ function FloatingPanelApp() {
   );
 
   const checkDashboardAutoStartTrigger = useCallback(async () => {
-    if (unfollowCtrlRef.current) return;
+    if (unfollowCtrlRef.current || autoStartTimerRef.current != null) return;
     const trigger = await consumeAutoStartUnfollow();
     if (!trigger) return;
     const targetScope: ListScope =
       trigger.scope === "followers" ? "followers" : "following";
-    setTimeout(() => {
-      void launchUnfollowBatchNow(trigger.source_user_id, targetScope);
-    }, 900);
+    autoStartTimerRef.current = window.setTimeout(() => {
+      autoStartTimerRef.current = null;
+      if (!unfollowCtrlRef.current) {
+        void launchUnfollowBatchNow(trigger.source_user_id, targetScope);
+      }
+    }, 600);
   }, [launchUnfollowBatchNow]);
 
   useEffect(() => {
@@ -378,6 +405,9 @@ function FloatingPanelApp() {
         loadSchedulerSettings(ds.source_user_id)
       ]);
 
+      // Re-check synchronously after awaits so we never collide with a batch started in this tab while awaiting!
+      if (unfollowCtrlRef.current) return;
+
       if (checkpoint && checkpoint.status === "running") {
         const ctrl = new TaskController();
         unfollowCtrlRef.current = ctrl;
@@ -409,6 +439,7 @@ function FloatingPanelApp() {
       }
 
       if (
+        !unfollowCtrlRef.current &&
         sched.mode === "auto" &&
         sched.auto_status === "scheduled" &&
         sched.next_run_at
@@ -424,6 +455,29 @@ function FloatingPanelApp() {
   }, [reloadAll, launchUnfollowBatchNow]);
 
   useEffect(() => {
+    // Wire live cross-tab lease owner verification so crashed/refreshed tabs never leave ghost locks!
+    if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+      setLeaseLivenessChecker(async (ownerId: string) => {
+        try {
+          const resp: any = await chrome.runtime.sendMessage({
+            type: "XFC_CHECK_LEASE_ALIVE",
+            ownerId
+          });
+          return Boolean(resp?.alive);
+        } catch {
+          return false;
+        }
+      });
+    }
+
+    const handlePageTeardown = () => {
+      exportCtrlRef.current?.stop();
+      unfollowCtrlRef.current?.stop();
+      void releaseAllLocalLeases();
+    };
+    window.addEventListener("pagehide", handlePageTeardown);
+    window.addEventListener("beforeunload", handlePageTeardown);
+
     const timer = setInterval(() => void checkAutoAndRecovery(), 60_000);
     const onFocus = () => void checkAutoAndRecovery();
     window.addEventListener("focus", onFocus);
@@ -432,12 +486,24 @@ function FloatingPanelApp() {
       _sender: chrome.runtime.MessageSender,
       sendResponse: (response?: any) => void
     ) => {
+      if (msg?.type === "XFC_PING_LEASE_OWNER") {
+        const ownerId = String(msg.ownerId || "").trim();
+        sendResponse({ alive: Boolean(ownerId && getActiveLocalLeaseOwners().includes(ownerId)) });
+        return false;
+      }
       if (msg?.type === "XFC_CHECK_AUTO_UNFOLLOW") void checkAutoAndRecovery();
       if (msg?.type === "XFC_AUTO_START_UNFOLLOW_NOW") {
+        if (unfollowCtrlRef.current) return false;
+        if (autoStartTimerRef.current != null) {
+          window.clearTimeout(autoStartTimerRef.current);
+          autoStartTimerRef.current = null;
+        }
         const targetScope: ListScope =
           msg.scope === "followers" ? "followers" : "following";
         void consumeAutoStartUnfollow().then(() => {
-          void launchUnfollowBatchNow(msg.sourceUserId, targetScope);
+          if (!unfollowCtrlRef.current) {
+            void launchUnfollowBatchNow(msg.sourceUserId, targetScope);
+          }
         });
       }
       if (msg?.type === "XFC_RELAY_FETCH_USER_DETAILS") {
@@ -467,7 +533,13 @@ function FloatingPanelApp() {
     void checkAutoAndRecovery();
     return () => {
       clearInterval(timer);
+      if (autoStartTimerRef.current != null) {
+        window.clearTimeout(autoStartTimerRef.current);
+        autoStartTimerRef.current = null;
+      }
       window.removeEventListener("focus", onFocus);
+      window.removeEventListener("pagehide", handlePageTeardown);
+      window.removeEventListener("beforeunload", handlePageTeardown);
       if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         chrome.runtime.onMessage.removeListener(onRuntimeMsg);
       }
@@ -475,6 +547,7 @@ function FloatingPanelApp() {
   }, [checkAutoAndRecovery, launchUnfollowBatchNow]);
 
   const handleStartExport = async (forceRestart = false) => {
+    if (exportCtrlRef.current) return;
     const runScope = scopeRef.current;
     const targetPageName =
       runScope === "followers"
@@ -1009,6 +1082,18 @@ function FloatingPanelApp() {
                       />
                     </div>
                     <span className="xfc-progress-text">{unfollowProgress.message}</span>
+                    {!unfollowRunning &&
+                    unfollowProgress.phase === "error" &&
+                    /标签页|任务锁|租约|tab|lease/i.test(unfollowProgress.message) ? (
+                      <button
+                        type="button"
+                        className="xfc-btn"
+                        style={{ marginTop: 6, fontSize: 11, padding: "4px 10px" }}
+                        onClick={() => void launchUnfollowBatchNow(undefined, undefined, true)}
+                      >
+                        {t(locale, "🔓 清除残留锁并立即重试", "🔓 Clear Stuck Lock & Retry")}
+                      </button>
+                    ) : null}
                   </div>
                 ) : null}
 

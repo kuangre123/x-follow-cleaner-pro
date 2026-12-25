@@ -49,6 +49,7 @@ import {
   loadDataset,
   loadSchedulerSettings,
   rebuildUnfollowQueue,
+  releaseAllLocalLeases,
   requestAutoStartUnfollow,
   restoreFullDatasetFromAccounts,
   saveAiTags,
@@ -206,7 +207,16 @@ export function DashboardApp() {
     const unsub = getStorageAdapter().subscribe(() => {
       void reload(scopeRef.current);
     });
-    return unsub;
+    const onUnload = () => {
+      void releaseAllLocalLeases();
+    };
+    window.addEventListener("pagehide", onUnload);
+    window.addEventListener("beforeunload", onUnload);
+    return () => {
+      unsub();
+      window.removeEventListener("pagehide", onUnload);
+      window.removeEventListener("beforeunload", onUnload);
+    };
   }, [reload]);
 
   const handleToggleLocale = async () => {
